@@ -1,7 +1,9 @@
 """Test AC Device."""
 
+import asyncio
 import logging
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Coroutine
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock, patch
@@ -10,15 +12,24 @@ import pytest
 
 from midealan.const import DeviceType, ProtocolVersion
 from midealan.crc8 import calculate
-from midealan.device import MideaDevice
+from midealan.device import (
+    TLS_DATA_TRANSMIT_TYPES,
+    TLS_MIN_FRAME_LENGTH,
+    MessageResult,
+    MideaDevice,
+    NoSupportedProtocol,
+)
 from midealan.devices.ac import (
+    AC_MODEL_CAPABILITIES,
     CAPABILITY_QUERY_RETRY_INTERVAL,
+    ACModelCapabilities,
     DeviceAttributes,
     MideaACDevice,
 )
 from midealan.devices.ac.message import (
     AIR_RECORD_POWER_OFF,
     AIR_RECORD_POWER_ON,
+    BBControlLayout,
     CapabilitiesAdditionalQuery,
     CapabilitiesQuery,
     CapabilityTag,
@@ -41,6 +52,7 @@ from midealan.devices.ac.message import (
     PropertiesSet,
     StateQuery,
     StateSet,
+    SubProtocolAuxHeatingSet,
     SubProtocolFreshAirSet,
     SubProtocolQuery,
     SubProtocolQuery10,
@@ -2508,8 +2520,22 @@ class TestMideaACDevice:
         basic[10] = 0x48  # follow_body_sense (0x40) | new_wind_machine (0x08)
         device.process_message(self._response(basic))
 
+        def confirm_send(
+            _device: MideaDevice,
+            _cmd: object,
+            _query: bool = False,
+            on_sent: Callable[[], None] | None = None,
+        ) -> None:
+            if on_sent is not None:
+                on_sent()
+
         with (
-            patch.object(device, "build_send"),
+            patch.object(
+                MideaDevice,
+                "build_send",
+                autospec=True,
+                side_effect=confirm_send,
+            ),
             patch("midealan.devices.ac.time.monotonic", return_value=100.0),
         ):
             device.set_attribute(DeviceAttributes.follow_me, False)
@@ -2528,8 +2554,22 @@ class TestMideaACDevice:
         basic[10] = 0 if enabled else 0x40
         device.process_message(self._response(basic))
 
+        def confirm_send(
+            _device: MideaDevice,
+            _cmd: object,
+            _query: bool = False,
+            on_sent: Callable[[], None] | None = None,
+        ) -> None:
+            if on_sent is not None:
+                on_sent()
+
         with (
-            patch.object(device, "build_send") as send,
+            patch.object(
+                MideaDevice,
+                "build_send",
+                autospec=True,
+                side_effect=confirm_send,
+            ) as send,
             patch("midealan.devices.ac.time.monotonic", return_value=100.0),
         ):
             device.set_attribute(DeviceAttributes.follow_me, enabled)
@@ -2537,28 +2577,52 @@ class TestMideaACDevice:
             device.process_message(self._response(basic))
             device.set_target_temperature(21, mode=None)
 
-        assert bool(send.call_args.args[0].body[10] & 0x40) is enabled
+        assert bool(send.call_args.args[1].body[10] & 0x40) is enabled
         basic[10] = 0x40 if enabled else 0
         device.process_message(self._response(basic))
         assert device.attributes[DeviceAttributes.follow_me] is enabled
-        assert device._pending_wired_follow_me is None
+        assert not device._bb_wired_follow_me.entries
 
     def test_bb_wired_follow_me_pending_write_expires_without_confirmation(
         self,
     ) -> None:
         """Fall back to the reported state if the requested value never arrives."""
         device = self._make_device("23096633", 1)
+        basic = bytearray(75)
+        basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        device.process_message(self._response(basic))
+
+        def confirm_send(
+            _device: MideaDevice,
+            _cmd: object,
+            _query: bool = False,
+            on_sent: Callable[[], None] | None = None,
+        ) -> None:
+            if on_sent is not None:
+                on_sent()
+
         with (
-            patch.object(device, "build_send") as send,
+            patch.object(
+                MideaDevice,
+                "build_send",
+                autospec=True,
+                side_effect=confirm_send,
+            ) as send,
             patch("midealan.devices.ac.time.monotonic", return_value=100.0),
         ):
             device.set_attribute(DeviceAttributes.follow_me, True)
             device.set_target_temperature(21, mode=None)
-            assert send.call_args.args[0].body[10] & 0x40
+            assert isinstance(send.call_args.args[1], MessageSubProtocolSet)
+            assert send.call_args.args[1].body[10] & 0x40
 
-        assert device.attributes[DeviceAttributes.follow_me] is None
+        assert device.attributes[DeviceAttributes.follow_me] is False
         with patch("midealan.devices.ac.time.monotonic", return_value=106.0):
             assert not device.make_subprotocol_message_set().body[10] & 0x40
+            non_matching = bytearray(75)
+            non_matching[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+            non_matching[10] = 0
+            device.process_message(self._response(non_matching))
+            assert not device._bb_wired_follow_me.entries
 
     @pytest.mark.parametrize("group", [0x11, 0x20, 0xF1])
     def test_bb_wired_follow_me_status_requires_complete_payload(
@@ -2590,8 +2654,23 @@ class TestMideaACDevice:
         body[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
         body[10] = 0x40
         device.process_message(self._response(body))
+
+        def confirm_send(
+            _device: MideaDevice,
+            _cmd: object,
+            _query: bool = False,
+            on_sent: Callable[[], None] | None = None,
+        ) -> None:
+            if on_sent is not None:
+                on_sent()
+
         with (
-            patch.object(device, "build_send"),
+            patch.object(
+                MideaDevice,
+                "build_send",
+                autospec=True,
+                side_effect=confirm_send,
+            ),
             patch("midealan.devices.ac.time.monotonic", return_value=100.0),
         ):
             device.set_attribute(DeviceAttributes.follow_me, False)
@@ -2718,7 +2797,7 @@ class TestMideaACDevice:
         confirmed[21:23] = bytes((1, 80))
         status = device.process_message(self._response(confirmed))
         assert status[DeviceAttributes.fresh_air_power] is True
-        assert device._pending_standard_fresh_air is None
+        assert not device._bb_standard_fresh_air.entries
 
     def test_failed_standard_bb_fresh_air_write_is_not_pending(self) -> None:
         """Commit pending fresh-air intent only after the transport writes."""
@@ -2734,7 +2813,7 @@ class TestMideaACDevice:
         ):
             device.set_attribute(DeviceAttributes.fresh_air_power, True)
 
-        assert device._pending_standard_fresh_air is None
+        assert not device._bb_standard_fresh_air.entries
 
     def test_confirmed_standard_bb_fresh_air_is_preserved(self) -> None:
         """Use confirmed state after pending intent expires or is absent."""
@@ -2743,7 +2822,7 @@ class TestMideaACDevice:
         body[:6] = bytearray([0xBB, 0, 0, 0, 0, ListTypes.X11])
         body[21:23] = bytes((1, 80))
         device.process_message(self._response(body))
-        device._pending_standard_fresh_air = (False, 20, 0)
+        device._bb_standard_fresh_air.entries["fresh_air"] = ((False, 20), 0.0, 1)
 
         with patch.object(MideaDevice, "build_send") as base_send:
             device.set_target_temperature(23, None)
@@ -2844,6 +2923,3863 @@ class TestMideaACDevice:
 
         assert message.power is False
         assert message.speed == 60
+
+    @pytest.mark.parametrize(
+        ("enabled", "trailer"),
+        [(False, "e99a93"), (True, "e80c21")],
+    )
+    def test_bb_aux_heating_uses_vendor_single_control(
+        self,
+        enabled: bool,
+        trailer: str,
+    ) -> None:
+        """Send the C0/02 PTC single-control frame without optimistic mutation."""
+        device = self._make_device("23096633", 1)
+        device._attributes[DeviceAttributes.aux_heating] = not enabled
+        with patch.object(device, "build_send") as send:
+            device.set_attribute(DeviceAttributes.aux_heating, enabled)
+
+        send.assert_called_once()
+        command = send.call_args.args[0]
+        assert isinstance(command, SubProtocolAuxHeatingSet)
+        expected = (
+            "aa6800ffffc0000101000000000000000001c00254000001"
+            + ("01" if enabled else "00")
+            + "00" * 76
+            + trailer
+        )
+        assert command.body == bytearray.fromhex(expected)
+        assert device.attributes[DeviceAttributes.aux_heating] is (not enabled)
+
+    @pytest.mark.parametrize("enabled", [False, True])
+    def test_bb_aux_heating_pending_survives_stale_report_and_remerges(
+        self,
+        enabled: bool,
+    ) -> None:
+        """Keep PTC intent across stale replies, pre-built cmds, and expiry."""
+        device = self._make_device("23096633", 1)
+        device._writer = Mock()
+        basic = bytearray(75)
+        basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        basic[7] = 0x80 if enabled else 0x40
+        basic[51] = 0x41
+        basic[52] = 60
+        device.process_message(self._response(basic))
+
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0) as clock,
+        ):
+            # Pre-built full-state command must pick up PTC intent added before send.
+            prebuilt = device.make_subprotocol_message_set()
+            assert prebuilt.body[7] == (0x80 if enabled else 0x40)
+
+            device.set_attribute(DeviceAttributes.aux_heating, enabled)
+            device.process_message(self._response(basic))
+            device.build_send(prebuilt)
+            sent_prebuilt = send.call_args.args[0]
+            assert sent_prebuilt.body[7] == (0x40 if enabled else 0x80)
+            assert sent_prebuilt.body[51] == 0x01
+            assert sent_prebuilt.body[52] == 60
+            # Caller's command object must remain unmutated for safe reuse.
+            assert prebuilt.body[7] == (0x80 if enabled else 0x40)
+
+            # A pre-built command sent after the grace period must drop expired PTC.
+            expired = device.make_subprotocol_message_set()
+            clock.return_value = 106.0
+            device.build_send(expired)
+            sent_expired = send.call_args.args[0]
+            assert sent_expired.body[7] == (0x80 if enabled else 0x40)
+            assert send.call_count == 3
+
+        basic[7] = 0x40 if enabled else 0x80
+        device.process_message(self._response(basic))
+        assert device.attributes[DeviceAttributes.aux_heating] is enabled
+        assert not device._bb_aux_heating_pending.entries
+
+    def test_bb_aux_heat_mode_overrides_pending_and_survives_stale_report(self) -> None:
+        """Explicit aux_heat_mode replaces PTC pending until confirmed or expired."""
+        device = self._make_device("23096633", 1)
+        device._writer = Mock()
+        basic = bytearray(75)
+        basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        basic[7] = 0x80
+        basic[51] = 0x41
+        basic[52] = 60
+        device.process_message(self._response(basic))
+
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0) as clock,
+        ):
+            device.set_attribute(DeviceAttributes.aux_heating, True)
+            device.set_attribute(DeviceAttributes.aux_heat_mode, "off")
+            mode_cmd = send.call_args.args[0]
+            assert isinstance(mode_cmd, MessageSubProtocolSet)
+            assert mode_cmd.body[7] == 0x80
+            assert mode_cmd.body[51] == 0x01
+            assert mode_cmd.body[52] == 60
+
+            # A delayed PTC-ON status reply must not undo the explicit off command.
+            stale_on = bytearray(basic)
+            stale_on[7] = 0x40
+            device.process_message(self._response(stale_on))
+            device.set_target_temperature(21.0, mode=None)
+            assert send.call_args.args[0].body[7] == 0x80
+
+            # Matching confirmation clears the pending override.
+            device.process_message(self._response(basic))
+            assert not device._bb_aux_heating_pending.entries
+
+            device.set_attribute(DeviceAttributes.aux_heating, True)
+            clock.return_value = 106.0
+            device.process_message(self._response(basic))
+            assert not device._bb_aux_heating_pending.entries
+
+    @pytest.mark.parametrize(
+        "action",
+        [
+            lambda d: d.set_target_temperature(21.5, mode=None),
+            lambda d: d.set_attribute(DeviceAttributes.mode, 4),
+            lambda d: d.set_attribute(DeviceAttributes.fan_speed, 80),
+            lambda d: d.set_attribute(DeviceAttributes.eco_mode, True),
+            lambda d: d.set_attribute(DeviceAttributes.boost_mode, True),
+            lambda d: d.set_attribute(DeviceAttributes.sleep_mode, True),
+            lambda d: d.set_attribute(DeviceAttributes.dry, True),
+            lambda d: d.set_attribute(DeviceAttributes.aux_heat_mode, "off"),
+        ],
+    )
+    def test_bb_fresh_air_survives_full_state_writes(
+        self,
+        action: Callable[[MideaACDevice], None],
+    ) -> None:
+        """Preserve intake/exhaust state across every 23096633 0x20 full write."""
+        device = self._make_device("23096633", 1)
+        basic = bytearray(75)
+        basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        basic[6] = 0x01
+        basic[7] = 0x80
+        basic[51] = 0x41  # intake on + timer_effect bit 6 (must not be echoed)
+        basic[52] = 60
+        basic[53] = 100
+        device.process_message(self._response(basic))
+
+        with patch.object(device, "build_send") as send:
+            action(device)
+
+        send.assert_called_once()
+        cmd = send.call_args.args[0]
+        assert isinstance(cmd, MessageSubProtocolSet)
+        assert cmd.body[1] == 98
+        assert cmd.body[51] == 0x01
+        assert cmd.body[52] == 60
+        assert cmd.body[53] == 100
+        assert cmd.body[87] == 0x40
+
+    def test_bb_fresh_air_single_control_reuses_pending_speed(self) -> None:
+        """Back-to-back queued speed/off/on commands keep the pending speed."""
+        device = self._make_device("23096633", 1)
+        device._writer = Mock()
+        loop = Mock()
+        device._stream_loop = loop
+        basic = bytearray(75)
+        basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        basic[51] = 0x41
+        basic[52] = 60
+        device.process_message(self._response(basic))
+
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            device.set_attribute(DeviceAttributes.fresh_air_mode, "high")
+            device.set_attribute(DeviceAttributes.fresh_air_power, False)
+            device.set_attribute(DeviceAttributes.fresh_air_power, True)
+            device.set_target_temperature(21.0, mode=None)
+            queued = [call.args for call in loop.call_soon_threadsafe.call_args_list]
+            send.assert_not_called()
+
+            for callback, *args in queued:
+                callback(*args)
+
+            sent_cmds = [call.args[0] for call in send.call_args_list]
+            assert (sent_cmds[0].power, sent_cmds[0].speed) == (True, 80)
+            assert (sent_cmds[1].power, sent_cmds[1].speed) == (False, 80)
+            assert (sent_cmds[2].power, sent_cmds[2].speed) == (True, 80)
+            assert sent_cmds[3].body[51:53] == bytearray([0x01, 80])
+
+        assert (
+            device.make_subprotocol_fresh_air_set(
+                DeviceAttributes.fresh_air_mode,
+                "off",
+            ).inherit_speed
+            is True
+        )
+        assert (
+            device.make_subprotocol_fresh_air_set(
+                DeviceAttributes.fresh_air_fan_speed,
+                0,
+            ).inherit_speed
+            is True
+        )
+        assert (
+            device.make_subprotocol_fresh_air_set(
+                DeviceAttributes.fresh_air_mode,
+                "unknown",
+            ).inherit_speed
+            is True
+        )
+
+    def test_bb_aux_heat_mode_deferred_cache_sync(self) -> None:
+        """Defer explicit aux_heat_mode cache sync until LAN write succeeds."""
+        device = self._make_device("23096633", 1)
+        writer = Mock()
+        loop = Mock()
+        device._writer = writer
+        device._stream_loop = loop
+        basic = bytearray(75)
+        basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        basic[7] = 0x80
+        basic[51] = 0x41
+        basic[52] = 60
+        device.process_message(self._response(basic))
+
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            device.set_target_temperature(21.0, mode=None)
+            device.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            temp_cb, *temp_args = loop.call_soon_threadsafe.call_args_list[0].args
+            mode_cb, *mode_args = loop.call_soon_threadsafe.call_args_list[1].args
+
+            # Nothing is committed while commands sit in the executor queue.
+            assert device.attributes[DeviceAttributes.aux_heating] is False
+            assert not device._bb_aux_heating_pending.entries
+
+            temp_cb(*temp_args)
+            assert send.call_args.args[0].body[7] == 0x80
+
+            mode_cb(*mode_args)
+            assert send.call_args.args[0].body[7] == 0x40
+            assert device.attributes[DeviceAttributes.aux_heating] is True
+            assert device._bb_aux_heating_pending.entries["ptc"][:2] == (True, 105.0)
+
+            # A failed queued off command must not mutate cache or pending.
+            loop.call_soon_threadsafe.reset_mock()
+            send.side_effect = ConnectionResetError
+            device.set_attribute(DeviceAttributes.aux_heat_mode, "off")
+            fail_cb, *fail_args = loop.call_soon_threadsafe.call_args.args
+            with patch.object(device, "close_socket") as close:
+                fail_cb(*fail_args)
+                close.assert_called_once()
+            assert device.attributes[DeviceAttributes.aux_heating] is True
+            assert device._bb_aux_heating_pending.entries["ptc"][:2] == (True, 105.0)
+
+            # A dropped command on a stale writer must not mutate cache either.
+            loop.call_soon_threadsafe.reset_mock()
+            send.reset_mock()
+            send.side_effect = self._confirm_central_airflow_send
+            device.set_attribute(DeviceAttributes.aux_heat_mode, "off")
+            stale_cb, *stale_args = loop.call_soon_threadsafe.call_args.args
+            device._writer = Mock()
+            stale_cb(*stale_args)
+            send.assert_not_called()
+            assert device.attributes[DeviceAttributes.aux_heating] is True
+            assert device._bb_aux_heating_pending.entries["ptc"][:2] == (True, 105.0)
+
+    def test_bb_aux_heat_mode_links_survive_queued_temp_and_overrides(self) -> None:
+        """Keep forced power/mode/dry/fan_speed across queued follow-up writes."""
+        device = self._make_device("23096633", 1)
+        writer = Mock()
+        loop = Mock()
+        device._writer = writer
+        device._stream_loop = loop
+        basic = bytearray(75)
+        basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        basic[6] = 0x10  # power off, dry on
+        basic[7] = 0x80
+        basic[11] = 0x01  # cool (mode=2)
+        basic[13] = 60
+        basic[51] = 0x41
+        basic[52] = 60
+        device.process_message(self._response(basic))
+        device._attributes[DeviceAttributes.power] = False
+        device._attributes[DeviceAttributes.mode] = 2
+        device._attributes[DeviceAttributes.dry] = True
+        device._attributes[DeviceAttributes.fan_speed] = 60
+
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0) as clock,
+        ):
+            device.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            device.set_target_temperature(21.5, mode=None)
+            queued = [call.args for call in loop.call_soon_threadsafe.call_args_list]
+            for callback, *args in queued:
+                callback(*args)
+
+            mode_cmd, temp_cmd = (call.args[0] for call in send.call_args_list)
+            assert (mode_cmd.power, mode_cmd.mode, mode_cmd.aux_heating) == (
+                True,
+                4,
+                True,
+            )
+            assert (
+                temp_cmd.power,
+                temp_cmd.mode,
+                temp_cmd.dry,
+                temp_cmd.fan_speed,
+                temp_cmd.aux_heating,
+            ) == (True, 4, False, 60, True)
+
+            # Non-BB frames leave pending mode/aux state intact.
+            non_bb = bytearray(32)
+            non_bb[0] = 0xC0
+            non_bb[3] = 60
+            device.process_message(self._response(non_bb))
+            assert DeviceAttributes.mode in device._pending_mode_state
+
+            # Explicit mode/fan_speed/power writes override pending fields.
+            loop.call_soon_threadsafe.reset_mock()
+            send.reset_mock()
+            device._attributes[DeviceAttributes.mode] = 3  # DRY
+            device.set_attribute(DeviceAttributes.mode, 2)
+            device.set_attribute(DeviceAttributes.fan_speed, 80)
+            for callback, *args in [
+                call.args for call in loop.call_soon_threadsafe.call_args_list
+            ]:
+                callback(*args)
+            assert device._pending_mode_state[DeviceAttributes.mode][0] == 2
+            assert device._pending_mode_state[DeviceAttributes.fan_speed][0] == 80
+
+            # Explicit power=False clears pending mode; explicit off sets PTC off.
+            loop.call_soon_threadsafe.reset_mock()
+            device.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            device.set_attribute(DeviceAttributes.power, False)
+            for callback, *args in [
+                call.args for call in loop.call_soon_threadsafe.call_args_list
+            ]:
+                callback(*args)
+            assert DeviceAttributes.mode not in device._pending_mode_state
+            assert device._pending_mode_state[DeviceAttributes.power][0] is False
+
+            loop.call_soon_threadsafe.reset_mock()
+            device.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            device.set_attribute(DeviceAttributes.aux_heat_mode, "off")
+            for callback, *args in [
+                call.args for call in loop.call_soon_threadsafe.call_args_list
+            ]:
+                callback(*args)
+            assert device._pending_mode_state[DeviceAttributes.aux_heating][0] is False
+
+            # Matching BB status retires pending mode fields; expiry clears them.
+            loop.call_soon_threadsafe.reset_mock()
+            device.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            cb, *args = loop.call_soon_threadsafe.call_args.args
+            cb(*args)
+            assert DeviceAttributes.mode in device._pending_mode_state
+            partial = bytearray(basic)
+            partial[6] = 0x01
+            partial[11] = 0x03  # heat (mode=4)
+            partial[13] = 80
+            device.process_message(self._response(partial))
+            assert DeviceAttributes.mode not in device._pending_mode_state
+            assert DeviceAttributes.power not in device._pending_mode_state
+            assert DeviceAttributes.dry not in device._pending_mode_state
+            # A follow-up BB status after confirmation is a no-op.
+            device.process_message(self._response(partial))
+            assert DeviceAttributes.mode not in device._pending_mode_state
+
+            loop.call_soon_threadsafe.reset_mock()
+            device.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            cb, *args = loop.call_soon_threadsafe.call_args.args
+            cb(*args)
+            # Keep pending dry when explicit mode write does not touch dry.
+            assert DeviceAttributes.dry in device._pending_mode_state
+            send.reset_mock()
+            clock.return_value = 100.0
+            device.set_target_temperature(22.0, mode=4)
+            cb, *args = loop.call_soon_threadsafe.call_args.args
+            cb(*args)
+            assert DeviceAttributes.dry in device._pending_mode_state
+            clock.return_value = 106.0
+            device.set_target_temperature(22.0, mode=None)
+            cb, *args = loop.call_soon_threadsafe.call_args.args
+            cb(*args)
+            assert DeviceAttributes.dry in device._pending_mode_state
+
+            # Status report after deadline clears expired pending fields.
+            loop.call_soon_threadsafe.reset_mock()
+            clock.return_value = 200.0
+            device.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            cb, *args = loop.call_soon_threadsafe.call_args.args
+            cb(*args)
+            clock.return_value = 206.0
+            device.process_message(self._response(basic))
+            assert not device._pending_mode_state
+
+            # Mismatching status leaves pending fields intact.
+            loop.call_soon_threadsafe.reset_mock()
+            clock.return_value = 300.0
+            device.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            cb, *args = loop.call_soon_threadsafe.call_args.args
+            cb(*args)
+            mismatch = bytearray(basic)
+            mismatch[6] = 0x00
+            mismatch[11] = 0x01
+            mismatch[13] = 40
+            device.process_message(self._response(mismatch))
+            assert DeviceAttributes.mode in device._pending_mode_state
+
+            # Offline status is ignored while writer-scoped tracker does not match.
+            device._writer = None
+            device.process_message(self._response(basic))
+            assert DeviceAttributes.mode in device._pending_mode_state
+
+    def test_bb_fresh_air_deferred_mode_commit_and_failure_safety(self) -> None:
+        """Commit mode/power intent only after LAN send succeeds on 23096633."""
+        device = self._make_device("23096633", 1)
+        writer_a = Mock()
+        loop = Mock()
+        device._writer = writer_a
+        device._stream_loop = loop
+        device._attributes[DeviceAttributes.power] = False
+        device._attributes[DeviceAttributes.mode] = 2
+
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch.object(device, "queue_refresh") as refresh,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0) as clock,
+        ):
+            device.set_attribute(DeviceAttributes.mode, 4)
+            device.set_attribute(DeviceAttributes.power, False)
+            device.set_target_temperature(21.5, mode=4)
+            send.assert_not_called()
+            assert refresh.call_count == 3
+            assert device.attributes[DeviceAttributes.power] is False
+            assert device.attributes[DeviceAttributes.mode] == 2
+            assert not device._pending_mode_state
+
+            full = bytearray(75)
+            full[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+            full[51] = 0x41
+            full[52] = 60
+            device.process_message(self._response(full))
+
+            # Double queued mode=4, mode=3 then fresh-air invalidation keeps off/2.
+            refresh.reset_mock()
+            device.set_attribute(DeviceAttributes.mode, 4)
+            device.set_attribute(DeviceAttributes.mode, 3)
+            queued = [call.args for call in loop.call_soon_threadsafe.call_args_list]
+            assert device.attributes[DeviceAttributes.power] is False
+            assert device.attributes[DeviceAttributes.mode] == 2
+            device._bb_fresh_air_pending.state_known = False
+            for cb, *args in queued:
+                cb(*args)
+            send.assert_not_called()
+            assert refresh.call_count == 2
+            assert device.attributes[DeviceAttributes.power] is False
+            assert device.attributes[DeviceAttributes.mode] == 2
+            assert not device._pending_mode_state
+
+            # Double queued mode=4, mode=3 then disconnect keeps off/2.
+            loop.call_soon_threadsafe.reset_mock()
+            device.process_message(self._response(full))
+            device.set_attribute(DeviceAttributes.mode, 4)
+            device.set_attribute(DeviceAttributes.mode, 3)
+            queued = [call.args for call in loop.call_soon_threadsafe.call_args_list]
+            device._writer = Mock()
+            for cb, *args in queued:
+                cb(*args)
+            send.assert_not_called()
+            assert device.attributes[DeviceAttributes.power] is False
+            assert device.attributes[DeviceAttributes.mode] == 2
+            assert not device._pending_mode_state
+
+            # Queued mode=4 failing with ConnectionResetError keeps off/2.
+            loop.call_soon_threadsafe.reset_mock()
+            device._writer = writer_a
+            device.process_message(self._response(full))
+            send.side_effect = ConnectionResetError
+            device.set_attribute(DeviceAttributes.mode, 4)
+            fail_cb, *fail_args = loop.call_soon_threadsafe.call_args.args
+            with patch.object(device, "close_socket") as close:
+                fail_cb(*fail_args)
+                close.assert_called_once()
+            assert device.attributes[DeviceAttributes.power] is False
+            assert device.attributes[DeviceAttributes.mode] == 2
+            assert not device._pending_mode_state
+
+            # First queued mode=4 succeeds, second mode=3 fails -> retains mode=4.
+            loop.call_soon_threadsafe.reset_mock()
+            send.side_effect = self._confirm_central_airflow_send
+            device.set_attribute(DeviceAttributes.mode, 4)
+            device.set_attribute(DeviceAttributes.mode, 3)
+            cb1, *args1 = loop.call_soon_threadsafe.call_args_list[0].args
+            cb2, *args2 = loop.call_soon_threadsafe.call_args_list[1].args
+            cb1(*args1)
+            assert device.attributes[DeviceAttributes.power] is True
+            assert device.attributes[DeviceAttributes.mode] == 4
+            send.side_effect = ConnectionResetError
+            with patch.object(device, "close_socket") as close:
+                cb2(*args2)
+                close.assert_called_once()
+            assert device.attributes[DeviceAttributes.power] is True
+            assert device.attributes[DeviceAttributes.mode] == 4
+
+            # Queued mode=4 followed by temp merges committed mode/power onto temp.
+            loop.call_soon_threadsafe.reset_mock()
+            send.reset_mock()
+            send.side_effect = self._confirm_central_airflow_send
+            device._attributes[DeviceAttributes.power] = False
+            device._attributes[DeviceAttributes.mode] = 2
+            device._pending_mode_state.clear()
+            device.set_attribute(DeviceAttributes.mode, 4)
+            device.set_target_temperature(21.5, mode=None)
+            for cb, *args in [
+                call.args for call in loop.call_soon_threadsafe.call_args_list
+            ]:
+                cb(*args)
+            temp_cmd = send.call_args.args[0]
+            assert (temp_cmd.power, temp_cmd.mode) == (True, 4)
+
+            # Expired pending mode is not merged on follow-up temp write.
+            loop.call_soon_threadsafe.reset_mock()
+            device._attributes[DeviceAttributes.power] = False
+            device._attributes[DeviceAttributes.mode] = 2
+            clock.return_value = 106.0
+            device.set_target_temperature(21.0, mode=None)
+            cb, *args = loop.call_soon_threadsafe.call_args.args
+            cb(*args)
+            expired_cmd = send.call_args.args[0]
+            assert (expired_cmd.power, expired_cmd.mode) == (False, 2)
+
+            # Offline send with writer is None does not crash or touch pending.
+            device._writer = None
+            device._stream_loop = None
+            device.process_message(self._response(full))
+            with patch.object(MideaDevice, "build_send"):
+                device.set_attribute(DeviceAttributes.mode, 4)
+            assert device.attributes[DeviceAttributes.power] is False
+            assert device.attributes[DeviceAttributes.mode] == 2
+
+    @pytest.mark.parametrize(
+        ("aux_mode", "expected_mode"),
+        [("aux_heat", 4), ("aux_only", 4), ("off", 2)],
+    )
+    def test_bb_aux_heat_mode_beats_pending_cool_mode(
+        self,
+        aux_mode: str,
+        expected_mode: int,
+    ) -> None:
+        """Forced heat from aux_heat_mode overrides an earlier pending cool mode."""
+        device = self._make_device("23096633", 1)
+        device._writer = Mock()
+        basic = bytearray(75)
+        basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        basic[6] = 0x01
+        basic[7] = 0x80
+        basic[11] = 0x01  # cool (mode=2)
+        basic[51] = 0x41
+        basic[52] = 60
+        device.process_message(self._response(basic))
+
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            device.set_attribute(DeviceAttributes.mode, 2)
+            assert send.call_args.args[0].mode == 2
+            device.set_attribute(DeviceAttributes.aux_heat_mode, aux_mode)
+            assert send.call_args.args[0].mode == expected_mode
+            device.set_target_temperature(21.5, mode=None)
+            assert send.call_args.args[0].mode == expected_mode
+
+    def test_bb_fresh_air_exhaust_on_retires_older_intake_pending(self) -> None:
+        """Confirmed exhaust-on status clears older intake intent, not newer."""
+        device = self._make_device("23096633", 1)
+        device._writer = Mock()
+        basic = bytearray(75)
+        basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        basic[51] = 0x40
+        device.process_message(self._response(basic))
+
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            device.set_attribute(DeviceAttributes.fresh_air_mode, "medium")
+            device.set_attribute(DeviceAttributes.fresh_air_exhaust_mode, "high")
+            # Hardware clears intake bit when exhaust turns on via C0/02.
+            exhaust_only = bytearray(basic)
+            exhaust_only[51] = 0x42
+            exhaust_only[52] = 60
+            exhaust_only[53] = 80
+            device.process_message(self._response(exhaust_only))
+            device.set_target_temperature(21.0, mode=None)
+            assert send.call_args.args[0].body[51] == 0x02
+
+            # A newer intake-on command issued after exhaust-on stays pending.
+            device.set_attribute(DeviceAttributes.fresh_air_exhaust_mode, "high")
+            device.set_attribute(DeviceAttributes.fresh_air_mode, "medium")
+            device.process_message(self._response(exhaust_only))
+            device.set_target_temperature(21.0, mode=None)
+            assert send.call_args.args[0].body[51] == 0x03
+
+    def test_bb_fresh_air_pending_survives_stale_report_and_reconnect(self) -> None:
+        """Preserve pending intake/exhaust state across stale replies and sockets."""
+        device = self._make_device("23096633", 1)
+        writer_a = Mock()
+        writer_b = Mock()
+        device._writer = writer_a
+        basic = bytearray(75)
+        basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        basic[51] = 0x40
+        basic[52] = 0
+        basic[53] = 0
+        device.process_message(self._response(basic))
+
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0) as clock,
+        ):
+            device.set_attribute(DeviceAttributes.fresh_air_mode, "medium")
+            device.process_message(self._response(basic))
+            device.set_target_temperature(21.0, mode=None)
+            cmd = send.call_args.args[0]
+            assert cmd.body[51] == 0x01
+            assert cmd.body[52] == 60
+            assert cmd.body[53] == 0
+
+            # Switching to a new connection drops the previous writer's state.
+            # One pending axis alone must not send stale state for the other.
+            device._writer = writer_b
+            assert device.make_subprotocol_message_set().bb_fresh_air_known is False
+            device.set_attribute(DeviceAttributes.fresh_air_exhaust_mode, "high")
+            assert device._bb_fresh_air_pending.writer is writer_b
+            assert False not in device._bb_fresh_air_pending.entries
+            send.reset_mock()
+            with patch.object(device, "queue_refresh") as refresh:
+                device.set_target_temperature(21.0, mode=None)
+                send.assert_not_called()
+                refresh.assert_called_once()
+
+            # Once both axes have active pending on the new writer, 90B is allowed.
+            device.set_attribute(DeviceAttributes.fresh_air_mode, "medium")
+            device.set_target_temperature(21.0, mode=None)
+            cmd = send.call_args.args[0]
+            assert cmd.bb_fresh_air_known is True
+            assert cmd.body[51:54] == bytearray([0x03, 60, 80])
+
+            # Non-fresh-air frame leaves pending intact.
+            short = bytearray(23)
+            short[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+            device.process_message(self._response(short))
+            assert True in device._bb_fresh_air_pending.entries
+
+            # Stale report on a new writer clears old pending without throwing.
+            device._writer = writer_a
+            device.process_message(self._response(basic))
+            assert not device._bb_fresh_air_pending.entries
+
+            # Stale report on active writer leaves pending intact; match clears it.
+            device.set_attribute(DeviceAttributes.fresh_air_exhaust_mode, "high")
+            device.process_message(self._response(basic))
+            assert True in device._bb_fresh_air_pending.entries
+            exhaust_on = bytearray(basic)
+            exhaust_on[51] = 0x42
+            exhaust_on[53] = 80
+            device.process_message(self._response(exhaust_on))
+            assert True not in device._bb_fresh_air_pending.entries
+
+            # An unconfirmed pending entry expires after the grace period.
+            device.set_attribute(DeviceAttributes.fresh_air_power, False)
+            clock.return_value = 106.0
+            device.process_message(self._response(exhaust_on))
+            assert not device._bb_fresh_air_pending.entries
+
+    def test_bb_single_control_queue_failure_and_cloud_isolation(self) -> None:
+        """Commit BB single-control pending only after an active LAN write."""
+        device = self._make_device("23096633", 1)
+        old_writer = Mock()
+        loop = Mock()
+        device._writer = old_writer
+        device._stream_loop = loop
+        callback = Mock()
+
+        with patch.object(
+            MideaDevice,
+            "_build_send",
+            side_effect=self._confirm_central_airflow_send,
+        ) as send:
+            device.set_attribute(DeviceAttributes.aux_heating, True)
+            ptc_cb, *ptc_args = loop.call_soon_threadsafe.call_args.args
+            device.set_attribute(DeviceAttributes.fresh_air_mode, "high")
+            fa_cb, *fa_args = loop.call_soon_threadsafe.call_args.args
+            # Merely queuing commands must not commit pending intent.
+            assert not device._bb_aux_heating_pending.entries
+            assert not device._bb_fresh_air_pending.entries
+            send.assert_not_called()
+
+            # A queued write dropped after reconnect must not commit pending.
+            device._writer = Mock()
+            ptc_cb(*ptc_args)
+            fa_cb(*fa_args)
+            send.assert_not_called()
+            assert not device._bb_aux_heating_pending.entries
+            assert not device._bb_fresh_air_pending.entries
+
+            # Failing scheduled write closes socket without committing pending.
+            active_writer = Mock()
+            device._writer = active_writer
+            send.side_effect = ConnectionResetError
+            device.set_attribute(DeviceAttributes.aux_heating, True)
+            fail_cb, *fail_args = loop.call_soon_threadsafe.call_args.args
+            with patch.object(device, "close_socket") as close:
+                fail_cb(*fail_args)
+                close.assert_called_once()
+            assert not device._bb_aux_heating_pending.entries
+
+            # Successful send publishes pending and invokes on_sent.
+            send.side_effect = self._confirm_central_airflow_send
+            device._stream_loop = None
+            device.build_send(
+                SubProtocolFreshAirSet(ProtocolVersion.V1, True, 80),
+                on_sent=callback,
+            )
+            callback.assert_called_once()
+            assert device._bb_fresh_air_pending.entries[False][0] == (True, 80)
+
+        # Offline/cloud path (writer is None) neither commits nor reuses pending.
+        device._writer = None
+        full = bytearray(75)
+        full[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        full[51] = 0x41
+        full[52] = 60
+        device.process_message(self._response(full))
+        device._bb_aux_heating_pending.record(
+            active_writer,
+            "ptc",
+            True,
+            100.0,
+            100.0,
+        )
+        with (
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+            patch.object(MideaDevice, "build_send") as super_send,
+        ):
+            device.set_attribute(DeviceAttributes.fresh_air_mode, "medium")
+            offline_cmd = device.make_subprotocol_message_set()
+            assert offline_cmd.aux_heating is False
+            device.build_send(offline_cmd)
+        assert super_send.call_count == 2
+        assert device._bb_fresh_air_pending.writer is None
+
+    def test_bb_fresh_air_build_send_merges_pending_on_send(self) -> None:
+        """Refresh fresh-air fields right before LAN send and handle offline path."""
+        device = self._make_device("23096633", 1)
+        writer = Mock()
+        device._writer = writer
+        basic = bytearray(75)
+        basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        basic[51] = 0x40
+        device.process_message(self._response(basic))
+
+        device._bb_fresh_air_pending.record(writer, False, (True, 40), 100.0, 100.0)
+        live_cmd = device.make_subprotocol_message_set()
+        live_cmd.bb_fresh_air_power = False
+        live_cmd.bb_fresh_air_fan_speed = 0
+        callback = Mock()
+
+        def invoke_on_sent(
+            _cmd: MessageSubProtocolSet,
+            _query: bool,
+            on_sent: Callable[[], None],
+            *,
+            lan_only: bool,
+        ) -> None:
+            assert lan_only is True
+            on_sent()
+
+        with (
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=invoke_on_sent,
+            ) as send_live,
+        ):
+            device.build_send(live_cmd, on_sent=callback)
+        send_live.assert_called_once()
+        sent_live = send_live.call_args.args[0]
+        assert sent_live.bb_fresh_air_power is True
+        assert sent_live.bb_fresh_air_fan_speed == 40
+        assert live_cmd.bb_fresh_air_power is False
+        callback.assert_called_once()
+
+    def test_bb_fresh_air_unknown_state_and_non_target_models(self) -> None:
+        """Skip unconfirmed 90B fresh-air encoding and leave others intact."""
+        device = self._make_device("23096633", 1)
+        writer = Mock()
+        device._writer = writer
+        assert device.attributes[DeviceAttributes.fresh_air_exhaust_power] is None
+        assert device.attributes[DeviceAttributes.fresh_air_exhaust_speed] is None
+
+        # Before any complete BB fresh-air status, do not fabricate 00 00 00.
+        cmd = device.make_subprotocol_message_set()
+        assert cmd.bb_fresh_air is True
+        assert cmd.bb_fresh_air_known is False
+        assert cmd.body[1] == 45
+
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch.object(device, "queue_refresh") as refresh,
+        ):
+            device.build_send(cmd)
+            send.assert_not_called()
+            refresh.assert_called_once()
+        assert cmd.bb_fresh_air_known is False
+
+        # Short status frames do not mark fresh-air state as confirmed.
+        short = bytearray(6 + 49)
+        short[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        device.process_message(self._response(short))
+        assert device._bb_fresh_air_pending.state_known is False
+
+        # A pre-built command upgrades to 90B once complete status arrives.
+        prebuilt = device.make_subprotocol_message_set()
+        assert prebuilt.body[1] == 45
+        full = bytearray(75)
+        full[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        full[51] = 0x41
+        full[52] = 60
+        full[53] = 100
+        device.process_message(self._response(full))
+        with patch.object(
+            MideaDevice,
+            "_build_send",
+            side_effect=self._confirm_central_airflow_send,
+        ) as send:
+            device.build_send(prebuilt)
+        sent_prebuilt = send.call_args.args[0]
+        assert sent_prebuilt.bb_fresh_air_known is True
+        assert sent_prebuilt.body[1] == 98
+        assert sent_prebuilt.body[51:54] == bytearray([0x01, 60, 100])
+        assert prebuilt.bb_fresh_air_known is False
+
+        # Reconnect reset clears confirmed fresh-air and pending state.
+        device.reset_init_query()
+        assert device._bb_fresh_air_pending.state_known is False
+        assert device._bb_fresh_air_pending.state_writer is None
+        assert not device._bb_fresh_air_pending.entries
+
+        for model, subtype in (("23096633", 8), ("23096725", 1), ("22396569", 1)):
+            other = self._make_device(model, subtype)
+            other._used_subprotocol = True
+            other_cmd = other.make_subprotocol_message_set()
+            assert other_cmd.bb_fresh_air is False
+            assert other_cmd.body[1] == 45
+            with patch.object(other, "build_send") as send:
+                other.set_attribute(DeviceAttributes.aux_heating, False)
+            sent = send.call_args.args[0]
+            assert isinstance(sent, MessageSubProtocolSet)
+            assert sent.body[1] == 45
+
+        # Independent capability flags stay isolated on full-state writes.
+        fresh_only = self._make_device("23096633", 1)
+        fresh_only._writer = writer
+        fresh_only._model_capabilities = ACModelCapabilities(
+            uses_bb_protocol=True,
+            bb_control_layout=BBControlLayout.AC_23096633_V1,
+            has_bb_fresh_air=True,
+        )
+        fresh_only._bb_aux_heating_pending.record(writer, "ptc", True, 100.0, 100.0)
+        with patch("midealan.devices.ac.time.monotonic", return_value=100.0):
+            fresh_cmd = fresh_only.make_subprotocol_message_set()
+        assert fresh_cmd.bb_fresh_air is True
+        assert fresh_cmd.aux_heating is False
+
+        ptc_only = self._make_device("23096633", 1)
+        ptc_only._writer = writer
+        ptc_only._model_capabilities = ACModelCapabilities(
+            uses_bb_protocol=True,
+            has_bb_ptc_single_control=True,
+        )
+        ptc_only._bb_aux_heating_pending.record(writer, "ptc", True, 100.0, 100.0)
+        with patch("midealan.devices.ac.time.monotonic", return_value=100.0):
+            ptc_cmd = ptc_only.make_subprotocol_message_set()
+        assert ptc_cmd.bb_fresh_air is False
+        assert ptc_cmd.aux_heating is True
+
+    def test_bb_confirmed_mode_survives_intervening_queued_temp(self) -> None:
+        """A confirmed mode status must not let a queued temp revert off/cool."""
+        device = self._make_device("23096633", 1)
+        writer = Mock()
+        loop = Mock()
+        device._writer = writer
+        device._stream_loop = loop
+        off_cool = bytearray(75)
+        off_cool[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        off_cool[6] = 0x00
+        off_cool[7] = 0x80
+        off_cool[11] = 0x00  # cool (mode=2)
+        off_cool[51] = 0x41
+        off_cool[52] = 60
+        device.process_message(self._response(off_cool))
+
+        on_heat = bytearray(off_cool)
+        on_heat[6] = 0x01
+        on_heat[11] = 0x03  # heat (mode=4)
+
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            device.set_attribute(DeviceAttributes.mode, 4)
+            device.set_target_temperature(23.0, mode=None)
+            mode_cb, *mode_args = loop.call_soon_threadsafe.call_args_list[0].args
+            temp_cb, *temp_args = loop.call_soon_threadsafe.call_args_list[1].args
+            mode_cb(*mode_args)
+            device.process_message(self._response(on_heat))
+            assert not device._pending_mode_state
+            temp_cb(*temp_args)
+            mode_cmd, temp_cmd = (call.args[0] for call in send.call_args_list)
+            assert (mode_cmd.power, mode_cmd.mode) == (True, 4)
+            assert (temp_cmd.power, temp_cmd.mode) == (True, 4)
+
+            # Same check for aux_heat_mode="aux_heat" confirmed before temp runs.
+            loop.call_soon_threadsafe.reset_mock()
+            send.reset_mock()
+            device.process_message(self._response(off_cool))
+            device.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            device.set_target_temperature(23.0, mode=None)
+            aux_cb, *aux_args = loop.call_soon_threadsafe.call_args_list[0].args
+            temp_cb, *temp_args = loop.call_soon_threadsafe.call_args_list[1].args
+            aux_cb(*aux_args)
+            on_heat_ptc = bytearray(on_heat)
+            on_heat_ptc[7] = 0x40
+            device.process_message(self._response(on_heat_ptc))
+            temp_cb(*temp_args)
+            temp_cmd = send.call_args_list[1].args[0]
+            assert (temp_cmd.power, temp_cmd.mode, temp_cmd.aux_heating) == (
+                True,
+                4,
+                True,
+            )
+
+    def test_bb_reconnect_clears_pending_mode_state(self) -> None:
+        """Reconnect clears pending mode so writer B status is never masked."""
+        device = self._make_device("23096633", 1)
+        writer_a = Mock()
+        writer_b = Mock()
+        device._writer = writer_a
+        basic = bytearray(75)
+        basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        basic[6] = 0x00
+        basic[7] = 0x80
+        basic[11] = 0x00  # cool (mode=2)
+        basic[51] = 0x41
+        basic[52] = 60
+        device.process_message(self._response(basic))
+
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            device.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            assert device._pending_mode_state
+            device.close_socket()
+            assert not device._pending_mode_state
+            device._writer = writer_b
+            device.process_message(self._response(basic))
+            device.set_target_temperature(23.0, mode=None)
+            temp_cmd = send.call_args.args[0]
+            assert (temp_cmd.power, temp_cmd.mode, temp_cmd.aux_heating) == (
+                False,
+                2,
+                False,
+            )
+
+    def test_bb_aux_heat_mode_off_inherits_dry_cleanup_links(self) -> None:
+        """Queued aux_heat_mode=off after aux_heat from DRY clears dry and fan."""
+        device = self._make_device("23096633", 1)
+        writer = Mock()
+        loop = Mock()
+        device._writer = writer
+        device._stream_loop = loop
+        dry = bytearray(75)
+        dry[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        dry[6] = 0x11  # power on, dry on
+        dry[7] = 0x80
+        dry[11] = 0x01  # dry (mode=3)
+        dry[13] = 40
+        dry[51] = 0x41
+        dry[52] = 60
+        device.process_message(self._response(dry))
+
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            device.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            device.set_attribute(DeviceAttributes.aux_heat_mode, "off")
+            for cb, *args in [
+                call.args for call in loop.call_soon_threadsafe.call_args_list
+            ]:
+                cb(*args)
+
+        first, second = (call.args[0] for call in send.call_args_list)
+        assert (first.power, first.mode, first.dry, first.fan_speed) == (
+            True,
+            4,
+            False,
+            102,
+        )
+        assert (
+            second.power,
+            second.mode,
+            second.dry,
+            second.fan_speed,
+            second.aux_heating,
+        ) == (True, 4, False, 102, False)
+        assert second.body[6] == 0x03
+
+    def test_bb_cloud_only_preserves_state_without_on_sent(self) -> None:
+        """Real cloud-only coroutine sends preserve BB intent before readback."""
+        device = self._make_device("23096633", 1)
+        device.set_cloud_only(True)
+        device._is_run = True
+        sent_frames: list[bytes] = []
+        done = threading.Event()
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        def run_loop() -> None:
+            asyncio.set_event_loop(loop)
+            ready.set()
+            loop.run_forever()
+
+        thread = threading.Thread(target=run_loop, daemon=True)
+        thread.start()
+        ready.wait(timeout=2)
+        device._loop = loop
+
+        async def fake_cloud_send(data: bytes) -> bytes | None:
+            sent_frames.append(data)
+            if len(sent_frames) >= 6:
+                done.set()
+            return None
+
+        device.set_cloud_send_factory(fake_cloud_send)
+        try:
+            full = bytearray(75)
+            full[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+            full[6] = 0x00
+            full[7] = 0x80
+            full[11] = 0x00  # cool (mode=2)
+            full[51] = 0x41
+            full[52] = 60
+            device.process_message(self._response(full))
+            with patch("midealan.devices.ac.time.monotonic", return_value=100.0):
+                device.set_attribute(DeviceAttributes.follow_me, True)
+                device.set_attribute(DeviceAttributes.fresh_air_mode, "high")
+                device.set_attribute(DeviceAttributes.fresh_air_power, False)
+                device.set_attribute(DeviceAttributes.fresh_air_power, True)
+                device.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+                device.set_target_temperature(23.0, mode=None)
+            assert done.wait(timeout=2)
+            # Last frame is the 0x20 full-state temperature write (body starts at 10).
+            temp_frame = sent_frames[-1]
+            temp_body = temp_frame[10:-1]
+            assert temp_body[6] & 0x01  # power on
+            assert temp_body[7] == 0x40  # PTC on
+            assert temp_body[10] & 0x40  # wired Follow Me on
+            assert temp_body[11] == 0x03  # heat mode
+            assert temp_body[51:53] == b"\x01\x50"  # intake on, speed 80
+
+            # Closing cloud-only loop rejects sends without committing pending.
+            device._bb_aux_heating_pending.pop("ptc")
+            device._loop = None
+            with pytest.raises(SocketException):
+                device.set_attribute(DeviceAttributes.aux_heating, True)
+            assert not device._bb_aux_heating_pending.entries
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=2)
+            loop.close()
+
+    def test_bb_explicit_power_and_factory_edits_survive_queued_writes(self) -> None:
+        """Preserve explicit power toggles and direct factory edits on 23096633."""
+        device = self._make_device("23096633", 1)
+        writer = Mock()
+        loop = Mock()
+        device._writer = writer
+        device._stream_loop = loop
+        basic = bytearray(75)
+        basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        basic[6] = 0x00  # power off
+        basic[7] = 0x80
+        basic[11] = 0x00  # cool (mode=2)
+        basic[51] = 0x41
+        basic[52] = 60
+        device.process_message(self._response(basic))
+
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            # mode=4 -> power=False -> temp must stay power=False.
+            device.set_attribute(DeviceAttributes.mode, 4)
+            device.set_attribute(DeviceAttributes.power, False)
+            device.set_target_temperature(23.0, mode=None)
+            for cb, *args in [
+                call.args for call in loop.call_soon_threadsafe.call_args_list
+            ]:
+                cb(*args)
+            states = [(c.args[0].power, c.args[0].mode) for c in send.call_args_list]
+            assert states == [(True, 4), (False, 4), (False, 4)]
+
+            # power=True -> temp from off must stay power=True.
+            loop.call_soon_threadsafe.reset_mock()
+            send.reset_mock()
+            device.process_message(self._response(basic))
+            device.set_attribute(DeviceAttributes.power, True)
+            device.set_target_temperature(23.0, mode=None)
+            for cb, *args in [
+                call.args for call in loop.call_soon_threadsafe.call_args_list
+            ]:
+                cb(*args)
+            states = [(c.args[0].power, c.args[0].mode) for c in send.call_args_list]
+            assert states == [(True, 2), (True, 2)]
+
+            # Direct factory edits are honored without explicit_fields.
+            send.reset_mock()
+            device._stream_loop = None
+            device.process_message(self._response(basic))
+            edited = device.make_subprotocol_message_set()
+            edited.power = True
+            edited.mode = 4
+            edited.aux_heating = True
+            device.build_send(edited)
+            assert (edited.power, edited.mode, edited.aux_heating) == (True, 4, True)
+
+            # Confirmed power=True/cool still honors direct edit to False/heat.
+            on_cool = bytearray(basic)
+            on_cool[6] = 0x01
+            device.process_message(self._response(on_cool))
+            edited_off = device.make_subprotocol_message_set()
+            edited_off.power = False
+            edited_off.mode = 4
+            device.build_send(edited_off)
+            assert (edited_off.power, edited_off.mode) == (False, 4)
+
+    def test_bb_dry_cleanup_survives_confirmation_and_mode_change(self) -> None:
+        """Keep dry=False/fan=102 across X11 confirms, off, and plain mode=4."""
+        device = self._make_device("23096633", 1)
+        writer = Mock()
+        loop = Mock()
+        device._writer = writer
+        device._stream_loop = loop
+        dry = bytearray(75)
+        dry[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        dry[6] = 0x11  # power on, dry on
+        dry[7] = 0x80
+        dry[11] = 0x01  # dry (mode=3)
+        dry[13] = 40
+        dry[51] = 0x41
+        dry[52] = 60
+        heat_clean = bytearray(dry)
+        heat_clean[6] = 0x01
+        heat_clean[7] = 0x40
+        heat_clean[11] = 0x03  # heat (mode=4)
+        heat_clean[13] = 102
+
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            # aux_heat -> X11 confirms -> queued off & temp keep dry=False, fan=102.
+            device.process_message(self._response(dry))
+            device.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            device.set_attribute(DeviceAttributes.aux_heat_mode, "off")
+            device.set_target_temperature(23.0, mode=None)
+            cbs = [call.args for call in loop.call_soon_threadsafe.call_args_list]
+            cbs[0][0](*cbs[0][1:])
+            device.process_message(self._response(heat_clean))
+            cbs[1][0](*cbs[1][1:])
+            cbs[2][0](*cbs[2][1:])
+            off_cmd, temp_cmd = (c.args[0] for c in send.call_args_list[1:])
+            assert (off_cmd.mode, off_cmd.dry, off_cmd.fan_speed) == (4, False, 102)
+            assert (temp_cmd.mode, temp_cmd.dry, temp_cmd.fan_speed) == (4, False, 102)
+
+            # Plain mode=4 -> queued temp without intervening X11 keeps cleanup.
+            loop.call_soon_threadsafe.reset_mock()
+            send.reset_mock()
+            device.process_message(self._response(dry))
+            device.set_attribute(DeviceAttributes.mode, 4)
+            device.set_target_temperature(23.0, mode=None)
+            for cb, *args in [
+                call.args for call in loop.call_soon_threadsafe.call_args_list
+            ]:
+                cb(*args)
+            mode_cmd, temp_cmd = (c.args[0] for c in send.call_args_list)
+            assert (mode_cmd.mode, mode_cmd.dry, mode_cmd.fan_speed) == (4, False, 102)
+            assert (temp_cmd.mode, temp_cmd.dry, temp_cmd.fan_speed) == (4, False, 102)
+
+    def test_bb_cloud_failure_rollback_and_offline_connect_race(self) -> None:
+        """Roll back failed cloud coroutines and block offline-to-LAN races."""
+        device = self._make_device("23096633", 1)
+        device.set_cloud_only(True)
+        device._is_run = True
+        full = bytearray(75)
+        full[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        full[6] = 0x00
+        full[7] = 0x80
+        full[11] = 0x00  # cool
+        full[51] = 0x41
+        full[52] = 60
+        device.process_message(self._response(full))
+
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
+        failed_all = threading.Event()
+        fail_next = True
+
+        def run_loop() -> None:
+            asyncio.set_event_loop(loop)
+            ready.set()
+            loop.run_forever()
+
+        thread = threading.Thread(target=run_loop, daemon=True)
+        thread.start()
+        ready.wait(timeout=2)
+        device._loop = loop
+
+        async def flaky_cloud_send(_data: bytes) -> bytes | None:
+            if fail_next:
+                raise SocketException("cloud failed")
+            failed_all.set()
+            return None
+
+        def drain_loop() -> None:
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result(timeout=2)
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result(timeout=2)
+
+        device.set_cloud_send_factory(flaky_cloud_send)
+        try:
+            with patch("midealan.devices.ac.time.monotonic", return_value=100.0):
+                for attr, val in (
+                    (DeviceAttributes.follow_me, True),
+                    (DeviceAttributes.aux_heating, True),
+                    (DeviceAttributes.fresh_air_mode, "high"),
+                    (DeviceAttributes.aux_heat_mode, "aux_heat"),
+                ):
+                    device.set_attribute(attr, val)
+                    drain_loop()
+            assert not device._bb_wired_follow_me.entries
+            assert not device._bb_aux_heating_pending.entries
+            assert not device._bb_fresh_air_pending.entries
+            assert device.attributes[DeviceAttributes.power] is False
+            assert device.attributes[DeviceAttributes.mode] == 2
+            assert device.attributes[DeviceAttributes.aux_heating] is False
+            assert device.attributes[DeviceAttributes.aux_heat_mode] == "off"
+
+            # Late failure of an earlier command must not undo a newer command.
+            failed_all.clear()
+            fail_next = False
+            gate = asyncio.Event()
+            first_started = threading.Event()
+            call_no = 0
+
+            async def racing_cloud_send(_data: bytes) -> bytes | None:
+                nonlocal call_no
+                call_no += 1
+                if call_no == 1:
+                    first_started.set()
+                    await gate.wait()
+                    raise SocketException("late fail")
+                failed_all.set()
+                return None
+
+            device.set_cloud_send_factory(racing_cloud_send)
+            with patch("midealan.devices.ac.time.monotonic", return_value=100.0):
+                device.set_attribute(DeviceAttributes.fresh_air_mode, "low")
+                assert first_started.wait(timeout=2)
+                device.set_attribute(DeviceAttributes.fresh_air_mode, "high")
+                assert failed_all.wait(timeout=2)
+                loop.call_soon_threadsafe(gate.set)
+                drain_loop()
+            assert device._bb_fresh_air_pending.entries[False][0] == (True, 80)
+
+            # Failing fresh-air update restores previous pending value, and
+            # failing aux_heat_mode after a newer mode leaves newer mode intact.
+            fail_next = True
+            device.set_cloud_send_factory(flaky_cloud_send)
+            with patch("midealan.devices.ac.time.monotonic", return_value=100.0):
+                device.set_attribute(DeviceAttributes.fresh_air_mode, "low")
+                drain_loop()
+                assert device._bb_fresh_air_pending.entries[False][0] == (True, 80)
+            gate2 = asyncio.Event()
+            aux_started = threading.Event()
+            aux_call = 0
+
+            async def racing_aux_cloud(_data: bytes) -> bytes | None:
+                nonlocal aux_call
+                aux_call += 1
+                if aux_call == 1:
+                    aux_started.set()
+                    await gate2.wait()
+                    raise SocketException("late aux fail")
+                return None
+
+            device.set_cloud_send_factory(racing_aux_cloud)
+            with patch("midealan.devices.ac.time.monotonic", return_value=100.0):
+                device.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+                assert aux_started.wait(timeout=2)
+                device.set_attribute(DeviceAttributes.mode, 2)
+                loop.call_soon_threadsafe(gate2.set)
+                drain_loop()
+                assert device.attributes[DeviceAttributes.mode] == 2
+                # Also exercise PTC rollback when prev entry is restored.
+                device._bb_aux_heating_pending.record(None, "ptc", True, 5.0, 100.0)
+                device.set_cloud_send_factory(flaky_cloud_send)
+                device.set_attribute(DeviceAttributes.aux_heating, False)
+                drain_loop()
+                assert device._bb_aux_heating_pending.entries["ptc"][0] is True
+
+            # Writerless non-cloud send invokes callback unlocked and rejects
+            # if connect() lands mid-serialize().
+            offline = self._make_device("23096633", 1)
+            offline_cb = Mock()
+
+            def check_unlocked_and_send(
+                _dev: MideaDevice,
+                _cmd: object,
+                _query: bool = False,
+                on_sent: Callable[[], None] | None = None,
+            ) -> None:
+                assert on_sent is not None
+                on_sent()
+
+            with patch.object(
+                MideaDevice,
+                "build_send",
+                autospec=True,
+                side_effect=check_unlocked_and_send,
+            ):
+                offline.build_send(
+                    SubProtocolAuxHeatingSet(ProtocolVersion.V1, True),
+                    on_sent=offline_cb,
+                )
+            offline_cb.assert_called_once_with()
+
+            cmd = SubProtocolAuxHeatingSet(ProtocolVersion.V1, True)
+            orig_serialize = cmd.serialize
+
+            def connect_mid_serialize() -> bytearray:
+                offline._reader = Mock()
+                offline._writer = Mock()
+                return orig_serialize()
+
+            cmd.serialize = connect_mid_serialize  # type: ignore[method-assign]
+            with pytest.raises(SocketException, match="Connection changed"):
+                offline.build_send(cmd)
+            assert not offline._bb_aux_heating_pending.entries
+
+            # Same unlocked offline callback path for MessageSubProtocolSet.
+            offline2 = self._make_device("23096633", 1)
+            offline2.process_message(self._response(full))
+            offline2_cb = Mock()
+            with patch.object(
+                MideaDevice,
+                "build_send",
+                autospec=True,
+                side_effect=check_unlocked_and_send,
+            ):
+                offline2.build_send(
+                    offline2.make_subprotocol_message_set(),
+                    on_sent=offline2_cb,
+                )
+            offline2_cb.assert_called_once_with()
+
+            # Late failure on single-control PTC / aux_heat_mode leaves newer seq.
+            gate3 = asyncio.Event()
+            ptc_started = threading.Event()
+            ptc_call = 0
+
+            async def racing_ptc_cloud(_data: bytes) -> bytes | None:
+                nonlocal ptc_call
+                ptc_call += 1
+                if ptc_call == 1:
+                    ptc_started.set()
+                    await gate3.wait()
+                    raise SocketException("late ptc fail")
+                return None
+
+            device.set_cloud_send_factory(racing_ptc_cloud)
+            with patch("midealan.devices.ac.time.monotonic", return_value=100.0):
+                device.set_attribute(DeviceAttributes.aux_heating, False)
+                assert ptc_started.wait(timeout=2)
+                device.set_attribute(DeviceAttributes.aux_heating, True)
+                loop.call_soon_threadsafe(gate3.set)
+                drain_loop()
+                assert device._bb_aux_heating_pending.entries["ptc"][0] is True
+                gate4 = asyncio.Event()
+                ptc_started.clear()
+                ptc_call = 0
+
+                async def racing_aux_state_cloud(_data: bytes) -> bytes | None:
+                    nonlocal ptc_call
+                    ptc_call += 1
+                    if ptc_call == 1:
+                        ptc_started.set()
+                        await gate4.wait()
+                        raise SocketException("late aux state fail")
+                    return None
+
+                device.set_cloud_send_factory(racing_aux_state_cloud)
+                device.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+                assert ptc_started.wait(timeout=2)
+                device.set_attribute(DeviceAttributes.aux_heat_mode, "off")
+                loop.call_soon_threadsafe(gate4.set)
+                drain_loop()
+                assert device._bb_aux_heating_pending.entries["ptc"][0] is False
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=2)
+            loop.close()
+
+    def test_bb_cloud_failure_rollback_airflow_standard_and_fan_gen(self) -> None:
+        """Roll back airflow/standard fresh air and guard explicit fan speed."""
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        def run_loop() -> None:
+            asyncio.set_event_loop(loop)
+            ready.set()
+            loop.run_forever()
+
+        thread = threading.Thread(target=run_loop, daemon=True)
+        thread.start()
+        ready.wait(timeout=2)
+
+        def drain_loop() -> None:
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result(timeout=2)
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result(timeout=2)
+
+        async def fail_cloud_send(_data: bytes) -> bytes | None:
+            raise SocketException("cloud failed")
+
+        try:
+            # Explicit fan_speed update bumps generation so a late cloud
+            # failure of an earlier aux_heat_mode cannot clobber fan_speed.
+            device = self._make_device("23096633", 1)
+            device.set_cloud_only(True)
+            device._is_run = True
+            device._loop = loop
+            full = bytearray(75)
+            full[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+            full[6] = 0x00
+            full[7] = 0x80
+            full[11] = 0x00  # cool
+            full[51] = 0x41
+            full[52] = 60
+            device.process_message(self._response(full))
+            gate = asyncio.Event()
+            started = threading.Event()
+            calls = 0
+
+            async def racing_aux_fan_cloud(_data: bytes) -> bytes | None:
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    started.set()
+                    await gate.wait()
+                    raise SocketException("late aux fail before fan")
+                return None
+
+            device.set_cloud_send_factory(racing_aux_fan_cloud)
+            with patch("midealan.devices.ac.time.monotonic", return_value=100.0):
+                device.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+                assert started.wait(timeout=2)
+                device.set_attribute(DeviceAttributes.fan_speed, 80)
+                loop.call_soon_threadsafe(gate.set)
+                drain_loop()
+                assert device.attributes[DeviceAttributes.fan_speed] == 80
+
+            # Cloud failure on bb_airflow (22396559) rolls back pending axis.
+            airflow_dev = self._make_device("22396559", 1)
+            airflow_dev.set_cloud_only(True)
+            airflow_dev._is_run = True
+            airflow_dev._loop = loop
+            airflow_dev.set_cloud_send_factory(fail_cloud_send)
+            with patch("midealan.devices.ac.time.monotonic", return_value=100.0):
+                airflow_dev.set_attribute(DeviceAttributes.swing_vertical, True)
+                drain_loop()
+            assert not airflow_dev._bb_airflow_pending.entries
+
+            # Cloud failure on standard fresh air (22396713) rolls back pending.
+            std_dev = self._make_device("22396713", 1)
+            std_dev.set_cloud_only(True)
+            std_dev._is_run = True
+            std_dev._loop = loop
+            std_dev.set_cloud_send_factory(fail_cloud_send)
+            with patch("midealan.devices.ac.time.monotonic", return_value=100.0):
+                std_dev.set_attribute(DeviceAttributes.fresh_air_mode, "high")
+                drain_loop()
+            assert not std_dev._bb_standard_fresh_air.entries
+
+            # Synchronous cloud error callback suppresses post-lock on_sent().
+            sync_cb = Mock()
+
+            def sync_fail_build_send(
+                _dev: MideaDevice,
+                _cmd: object,
+                _query: bool,
+                _on_sent: Callable[[], None] | None,
+                *,
+                lan_only: bool = False,
+                reject_lan: bool = False,
+                on_cloud_error: Callable[[], None] | None = None,
+            ) -> None:
+                del lan_only, reject_lan
+                assert on_cloud_error is not None
+                on_cloud_error()
+
+            aux_cmd = device._make_aux_heat_mode_set("aux_heat")
+            assert aux_cmd is not None
+            with patch.object(
+                MideaDevice,
+                "_build_send",
+                autospec=True,
+                side_effect=sync_fail_build_send,
+            ):
+                device.build_send(aux_cmd, on_sent=sync_cb)
+            sync_cb.assert_not_called()
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=2)
+            loop.close()
+
+    def test_bb_r3_mode_dry_factory_reconnect_and_limits(self) -> None:
+        """Cover R3 mode, DRY cleanup, factory reuse, reconnect, and limits."""
+        # Standard 22396713: skipped aux_heat_mode leaves cache clean, and
+        # queued aux_heat_mode -> temp carries aux_heating into the temp frame.
+        std = self._make_device("22396713", 1)
+        writer = Mock()
+        loop = Mock()
+        std._writer = writer
+        std._stream_loop = loop
+        std._attributes[DeviceAttributes.power] = False
+        std._attributes[DeviceAttributes.mode] = 2
+        std._attributes[DeviceAttributes.aux_heating] = False
+        with (
+            patch.object(std, "close_socket") as close,
+            patch.object(std, "queue_refresh") as refresh,
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0) as clock,
+        ):
+            std._bb_standard_fresh_air.record(
+                writer,
+                "fresh_air",
+                (True, 80),
+                5.0,
+                100.0,
+            )
+            std.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            cb, *args = loop.call_soon_threadsafe.call_args.args
+            clock.return_value = 106.0
+            cb(*args)
+            close.assert_not_called()
+            refresh.assert_called_once()
+            assert std.attributes[DeviceAttributes.power] is False
+            assert std.attributes[DeviceAttributes.mode] == 2
+            assert std.attributes[DeviceAttributes.aux_heating] is False
+            assert std.attributes[DeviceAttributes.aux_heat_mode] == "off"
+            std.set_attribute(DeviceAttributes.fresh_air_power, False)
+            cb2, *args2 = loop.call_soon_threadsafe.call_args.args
+            cb2(*args2)
+            assert (
+                send.call_args.args[0].power,
+                send.call_args.args[0].mode,
+                send.call_args.args[0].aux_heating,
+            ) == (False, 2, False)
+
+            initial = bytearray(30)
+            initial[:6] = bytearray([0xBB, 0, 0, 0, 0, ListTypes.X11])
+            initial[21:23] = bytes((1, 20))
+            std.process_message(self._response(initial))
+            loop.call_soon_threadsafe.reset_mock()
+            std.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            std.set_target_temperature(23.0, mode=None)
+            for queued_cb, *queued_args in [
+                call.args for call in loop.call_soon_threadsafe.call_args_list
+            ]:
+                queued_cb(*queued_args)
+            assert send.call_args.args[0].aux_heating is True
+
+            # Reconnect reverts unconfirmed optimistic heating on 22396713.
+            std.process_message(self._response(initial))
+            loop.call_soon_threadsafe.reset_mock()
+            std.set_attribute(DeviceAttributes.mode, 4)
+            cb, *args = loop.call_soon_threadsafe.call_args.args
+            cb(*args)
+            assert std.attributes[DeviceAttributes.power] is True
+        std.close_socket()
+        writer_b = Mock()
+        std._writer = writer_b
+        std._stream_loop = loop
+        std.process_message(self._response(initial))
+        loop.call_soon_threadsafe.reset_mock()
+        with patch.object(
+            MideaDevice,
+            "_build_send",
+            side_effect=self._confirm_central_airflow_send,
+        ) as send:
+            std.set_attribute(DeviceAttributes.fresh_air_power, False)
+            cb, *args = loop.call_soon_threadsafe.call_args.args
+            cb(*args)
+            assert (send.call_args.args[0].power, send.call_args.args[0].mode) == (
+                False,
+                2,
+            )
+
+        # 23096633: mode commit keeps pending dry/fan, DRY cleanup resolves at
+        # dispatch, non-explicit fan_speed isn't reverted, factory edits/reuse
+        # don't fabricate power=True, reconnect reverts unconfirmed heating, and
+        # off-loop mode change refreshes temperature limits.
+        dev = self._make_device("23096633", 1)
+        dev._writer = writer
+        dev._stream_loop = loop
+        loop.call_soon_threadsafe.reset_mock()
+        full = bytearray(75)
+        full[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        full[6] = 0x11  # power on, dry on
+        full[7] = 0x80
+        full[11] = 0x01  # dry (mode=3)
+        full[13] = 40
+        full[51] = 0x41
+        full[52] = 60
+        dev.process_message(self._response(full))
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            # Astra #5 / Neon #2.1: mode=4 -> temp(23, 4) -> stale DRY -> temp(22).
+            dev.set_attribute(DeviceAttributes.mode, 4)
+            dev.set_target_temperature(23.0, mode=4)
+            for queued_cb, *queued_args in [
+                call.args for call in loop.call_soon_threadsafe.call_args_list
+            ]:
+                queued_cb(*queued_args)
+            dev.process_message(self._response(full))
+            loop.call_soon_threadsafe.reset_mock()
+            dev.set_target_temperature(22.0, mode=None)
+            cb, *args = loop.call_soon_threadsafe.call_args.args
+            cb(*args)
+            last = send.call_args.args[0]
+            assert (last.mode, last.dry, last.fan_speed) == (4, False, 102)
+
+            # Astra #6: DRY -> heat -> fan 80 -> aux_heat sends 102, 80, 80.
+            dev.process_message(self._response(full))
+            loop.call_soon_threadsafe.reset_mock()
+            send.reset_mock()
+            dev.set_attribute(DeviceAttributes.mode, 4)
+            dev.set_attribute(DeviceAttributes.fan_speed, 80)
+            dev.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            for queued_cb, *queued_args in [
+                call.args for call in loop.call_soon_threadsafe.call_args_list
+            ]:
+                queued_cb(*queued_args)
+            speeds = [call.args[0].fan_speed for call in send.call_args_list]
+            assert speeds == [102, 80, 80]
+
+            # Neon #3.1: COOL -> aux_heat does not pin fan_speed=40.
+            dev.reset_init_query()
+            cool = bytearray(full)
+            cool[6] = 0x01
+            cool[11] = 0x00
+            cool[13] = 40
+            dev.process_message(self._response(cool))
+            loop.call_soon_threadsafe.reset_mock()
+            dev.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            cb, *args = loop.call_soon_threadsafe.call_args.args
+            cb(*args)
+            panel = bytearray(cool)
+            panel[7] = 0x40
+            panel[11] = 0x03
+            panel[13] = 102
+            dev.process_message(self._response(panel))
+            loop.call_soon_threadsafe.reset_mock()
+            dev.set_target_temperature(26.0, mode=None)
+            cb, *args = loop.call_soon_threadsafe.call_args.args
+            cb(*args)
+            assert send.call_args.args[0].fan_speed == 102
+
+            # Astra #8 / Neon #2.2: factory edit mode=4 stays off, power=False+mode=4
+            # preserves mode=4, and reusing factory_cmd does not pollute intent.
+            off_cool = bytearray(cool)
+            off_cool[6] = 0x00
+            dev.process_message(self._response(off_cool))
+            factory = dev.make_subprotocol_message_set()
+            factory.mode = 4
+            loop.call_soon_threadsafe.reset_mock()
+            dev.build_send(factory)
+            cb, *args = loop.call_soon_threadsafe.call_args.args
+            cb(*args)
+            assert (send.call_args.args[0].power, send.call_args.args[0].mode) == (
+                False,
+                4,
+            )
+            assert factory.power is False
+            dev.process_message(self._response(off_cool))
+            loop.call_soon_threadsafe.reset_mock()
+            dev.set_target_temperature(24.0, mode=None)
+            cb, *args = loop.call_soon_threadsafe.call_args.args
+            cb(*args)
+            assert (send.call_args.args[0].power, send.call_args.args[0].mode) == (
+                False,
+                4,
+            )
+            factory2 = dev.make_subprotocol_message_set()
+            factory2.power = False
+            factory2.mode = 4
+            loop.call_soon_threadsafe.reset_mock()
+            dev.build_send(factory2)
+            cb, *args = loop.call_soon_threadsafe.call_args.args
+            cb(*args)
+            factory2.target_temperature = 25.0
+            dev.build_send(factory2)
+            cb, *args = loop.call_soon_threadsafe.call_args.args
+            cb(*args)
+            assert (send.call_args.args[0].power, send.call_args.args[0].mode) == (
+                False,
+                4,
+            )
+
+            # Reconnect reverts unconfirmed optimistic heating on 23096633.
+            dev.process_message(self._response(off_cool))
+            loop.call_soon_threadsafe.reset_mock()
+            dev.set_attribute(DeviceAttributes.mode, 4)
+            cb, *args = loop.call_soon_threadsafe.call_args.args
+            cb(*args)
+            dev.close_socket()
+            writer_c = Mock()
+            dev._writer = writer_c
+            dev._stream_loop = loop
+            dev.set_attribute(DeviceAttributes.fresh_air_power, False)
+            dev.set_attribute(DeviceAttributes.fresh_air_exhaust_power, False)
+            for queued_cb, *queued_args in [
+                call.args for call in loop.call_soon_threadsafe.call_args_list
+            ]:
+                queued_cb(*queued_args)
+            loop.call_soon_threadsafe.reset_mock()
+            dev.set_target_temperature(22.0, mode=None)
+            cb, *args = loop.call_soon_threadsafe.call_args.args
+            cb(*args)
+            assert (send.call_args.args[0].power, send.call_args.args[0].mode) == (
+                False,
+                2,
+            )
+
+            # Neon #5: off-loop mode change updates B5 capability temp limits.
+            dev._capabilities = {
+                "temperature": {
+                    "cool": {"min": 17.0, "max": 30.0},
+                    "heat": {"min": 16.0, "max": 28.0},
+                },
+            }
+            dev.process_message(self._response(cool))
+            updates: list[dict[str, object]] = []
+            dev.register_update(updates.append)
+            loop.call_soon_threadsafe.reset_mock()
+            dev.set_attribute(DeviceAttributes.mode, 4)
+            cb, *args = loop.call_soon_threadsafe.call_args.args
+            cb(*args)
+            assert dev.attributes[DeviceAttributes.min_temperature] == 16.0
+            assert dev.attributes[DeviceAttributes.max_temperature] == 28.0
+            assert any(u.get("min_temperature") == 16.0 for u in updates)
+
+            # Non-preservation BB model leaving DRY still marks fan_speed explicit.
+            other = self._make_device("23096633", 8)
+            other._used_subprotocol = True
+            other._attributes[DeviceAttributes.mode] = 3
+            with patch.object(other, "build_send") as other_send:
+                other.set_attribute(DeviceAttributes.mode, 4)
+                assert (
+                    DeviceAttributes.fan_speed.value
+                    in other_send.call_args.args[0].explicit_fields
+                )
+                other._attributes[DeviceAttributes.mode] = 3
+                other.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+                assert (
+                    DeviceAttributes.fan_speed.value
+                    in other_send.call_args.args[0].explicit_fields
+                )
+
+            # Empty aux_updates in emit_aux_updates is a safe no-op.
+            no_updates: list[dict[str, object]] = []
+            dev.register_update(no_updates.append)
+            with patch.object(
+                dev,
+                "build_send",
+                side_effect=lambda _cmd, *, on_sent=None: (
+                    on_sent() if on_sent is not None else None
+                ),
+            ):
+                dev.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            assert not no_updates
+
+    def test_bb_r3_cloud_overlap_eager_race_and_reject_lan(self) -> None:
+        """Cover overlapping cloud failures, eager tasks, races, and reject_lan."""
+        device = self._make_device("23096633", 1)
+        device.set_cloud_only(True)
+        device._is_run = True
+        full = bytearray(75)
+        full[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        full[6] = 0x00
+        full[7] = 0x80
+        full[11] = 0x00  # cool
+        full[51] = 0x41
+        full[52] = 60
+        device.process_message(self._response(full))
+
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        def run_loop() -> None:
+            asyncio.set_event_loop(loop)
+            ready.set()
+            loop.run_forever()
+
+        thread = threading.Thread(target=run_loop, daemon=True)
+        thread.start()
+        ready.wait(timeout=2)
+        device._loop = loop
+
+        def drain_loop() -> None:
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result(timeout=2)
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result(timeout=2)
+
+        try:
+            # Astra #2: overlapping failures in submission order do not resurrect.
+            gates: list[asyncio.Event] = []
+            started: list[threading.Event] = []
+
+            def reset_ordered_cloud(count: int) -> None:
+                gates.clear()
+                started.clear()
+                for _ in range(count):
+                    gates.append(asyncio.Event())
+                    started.append(threading.Event())
+                idx = 0
+
+                async def ordered_fail(_data: bytes) -> bytes | None:
+                    nonlocal idx
+                    mine = idx
+                    idx += 1
+                    started[mine].set()
+                    await gates[mine].wait()
+                    raise SocketException(f"fail {mine}")
+
+                device.set_cloud_send_factory(ordered_fail)
+
+            with patch("midealan.devices.ac.time.monotonic", return_value=100.0):
+                reset_ordered_cloud(2)
+                device.set_attribute(DeviceAttributes.mode, 4)
+                assert started[0].wait(timeout=2)
+                device.set_attribute(DeviceAttributes.mode, 3)
+                assert started[1].wait(timeout=2)
+                loop.call_soon_threadsafe(gates[0].set)
+                drain_loop()
+                loop.call_soon_threadsafe(gates[1].set)
+                drain_loop()
+                assert device.attributes[DeviceAttributes.power] is False
+                assert device.attributes[DeviceAttributes.mode] == 2
+
+                reset_ordered_cloud(2)
+                device.set_attribute(DeviceAttributes.fresh_air_mode, "high")
+                assert started[0].wait(timeout=2)
+                device.set_attribute(DeviceAttributes.fresh_air_mode, "low")
+                assert started[1].wait(timeout=2)
+                loop.call_soon_threadsafe(gates[0].set)
+                drain_loop()
+                loop.call_soon_threadsafe(gates[1].set)
+                drain_loop()
+                assert not device._bb_fresh_air_pending.entries
+
+                reset_ordered_cloud(2)
+                device.set_attribute(DeviceAttributes.aux_heating, True)
+                assert started[0].wait(timeout=2)
+                device.set_attribute(DeviceAttributes.aux_heating, False)
+                assert started[1].wait(timeout=2)
+                loop.call_soon_threadsafe(gates[0].set)
+                drain_loop()
+                loop.call_soon_threadsafe(gates[1].set)
+                drain_loop()
+                assert not device._bb_aux_heating_pending.entries
+                # Late rollback_seq after confirmation/clear is a safe no-op.
+                device._bb_aux_heating_pending.rollback_seq("ptc", 999)
+
+                # Failing power=False restores cleared pending mode on cloud fail.
+                device.reset_init_query()
+                device.process_message(self._response(full))
+                power_calls = 0
+
+                async def mode_ok_power_fail(_data: bytes) -> bytes | None:
+                    nonlocal power_calls
+                    power_calls += 1
+                    if power_calls == 2:
+                        raise SocketException("power off failed")
+                    return None
+
+                device.set_cloud_send_factory(mode_ok_power_fail)
+                device.set_attribute(DeviceAttributes.mode, 4)
+                drain_loop()
+                device.set_attribute(DeviceAttributes.power, False)
+                drain_loop()
+                assert device.attributes[DeviceAttributes.power] is True
+                assert device._pending_mode_state[DeviceAttributes.mode][0] == 4
+                # Also cover power=False without prior pending mode.
+                device.reset_init_query()
+                device.process_message(self._response(full))
+                device.set_attribute(DeviceAttributes.power, False)
+                drain_loop()
+
+                # Neon #3.2: aux_heat succeeds, failing off restores aux_heat.
+                device.process_message(self._response(full))
+                ok_then_fail = 0
+
+                async def aux_ok_then_fail(_data: bytes) -> bytes | None:
+                    nonlocal ok_then_fail
+                    ok_then_fail += 1
+                    if ok_then_fail == 2:
+                        raise SocketException("off failed")
+                    return None
+
+                device.set_cloud_send_factory(aux_ok_then_fail)
+                device.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+                drain_loop()
+                device.set_attribute(DeviceAttributes.aux_heat_mode, "off")
+                drain_loop()
+                assert device.attributes[DeviceAttributes.aux_heating] is True
+                assert device.attributes[DeviceAttributes.aux_heat_mode] == "aux_heat"
+                assert device.attributes[DeviceAttributes.mode] == 4
+
+                # Neon #4.1: stale power/mode + real aux_heating status during
+                # in-flight mode=4 failure must preserve real aux_heating.
+                device.reset_init_query()
+                device.process_message(self._response(full))
+                reset_ordered_cloud(1)
+                device.set_attribute(DeviceAttributes.mode, 4)
+                assert started[0].wait(timeout=2)
+                aux_on = bytearray(full)
+                aux_on[7] = 0x40
+                device.process_message(self._response(aux_on))
+                loop.call_soon_threadsafe(gates[0].set)
+                drain_loop()
+                assert device.attributes[DeviceAttributes.power] is False
+                assert device.attributes[DeviceAttributes.mode] == 2
+                assert device.attributes[DeviceAttributes.aux_heating] is True
+                assert device.attributes[DeviceAttributes.aux_heat_mode] == "aux_heat"
+
+                # Astra #3: eager_task_factory immediate failure rolls back.
+                async def eager_fail_test() -> None:
+                    cur_loop = asyncio.get_running_loop()
+                    old_factory = cur_loop.get_task_factory()
+                    cur_loop.set_task_factory(asyncio.eager_task_factory)
+                    device._loop = cur_loop
+                    try:
+
+                        async def boom(_data: bytes) -> bytes | None:
+                            raise SocketException("eager boom")
+
+                        device.set_cloud_send_factory(boom)
+                        device.process_message(self._response(full))
+                        device.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+                        await asyncio.sleep(0)
+                    finally:
+                        cur_loop.set_task_factory(old_factory)
+
+                asyncio.run_coroutine_threadsafe(eager_fail_test(), loop).result(
+                    timeout=2,
+                )
+                device._loop = loop
+                assert device.attributes[DeviceAttributes.power] is False
+                assert device.attributes[DeviceAttributes.mode] == 2
+                assert device.attributes[DeviceAttributes.aux_heating] is False
+                assert device.attributes[DeviceAttributes.aux_heat_mode] == "off"
+
+                # Neon #4.3: rollback_cloud racing while emit_aux_updates is
+                # paused outside the lock cannot overwrite restored attributes.
+                entered_update = threading.Event()
+                resume_update = threading.Event()
+                update_calls: list[dict[str, object]] = []
+
+                def pausing_update(status: dict[str, object]) -> None:
+                    update_calls.append(status)
+                    if "aux_heat_mode" in status and not entered_update.is_set():
+                        entered_update.set()
+                        resume_update.wait(timeout=2)
+
+                device.register_update(pausing_update)
+                reset_ordered_cloud(1)
+                device.reset_init_query()
+                device.process_message(self._response(full))
+                setter_done = threading.Event()
+
+                def call_aux() -> None:
+                    try:
+                        device.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+                    finally:
+                        setter_done.set()
+
+                aux_thread = threading.Thread(target=call_aux)
+                aux_thread.start()
+                assert entered_update.wait(timeout=2)
+                assert started[0].wait(timeout=2)
+                loop.call_soon_threadsafe(gates[0].set)
+                drain_loop()
+                resume_update.set()
+                aux_thread.join(timeout=2)
+                assert setter_done.is_set()
+                assert device.attributes[DeviceAttributes.power] is False
+                assert device.attributes[DeviceAttributes.mode] == 2
+                assert device.attributes[DeviceAttributes.aux_heating] is False
+                assert device.attributes[DeviceAttributes.aux_heat_mode] == "off"
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=2)
+            loop.close()
+
+    def test_bb_r3_thread_local_reject_lan_and_sync_guards(self) -> None:
+        """Cover thread-local writerless guard, reject_lan race, and sync guards."""
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        def run_loop() -> None:
+            asyncio.set_event_loop(loop)
+            ready.set()
+            loop.run_forever()
+
+        thread = threading.Thread(target=run_loop, daemon=True)
+        thread.start()
+        ready.wait(timeout=2)
+        try:
+            # Neon #1.1: _writerless_bb_local does not poison another thread.
+            live = self._make_device("23096633", 1)
+            live._reader = Mock()
+            live._writer = Mock()
+            live._stream_loop = loop
+            live._writerless_bb_local.active = True
+            other_err: list[Exception] = []
+
+            def other_thread_query() -> None:
+                try:
+                    with patch.object(live, "send_message"):
+                        live.build_send(SubProtocolQuery11(3), query=True)
+                except Exception as exc:  # noqa: BLE001
+                    other_err.append(exc)
+
+            t = threading.Thread(target=other_thread_query)
+            t.start()
+            t.join(timeout=2)
+            assert not other_err
+
+            # Astra #7 / Neon #1.2: connect() during PacketBuilder.finalize()
+            # cannot bypass reject_lan.
+            offline = self._make_device("23096633", 1)
+            offline_cmd = SubProtocolAuxHeatingSet(ProtocolVersion.V1, True)
+            with (
+                patch("midealan.device.PacketBuilder.finalize") as finalize,
+                patch.object(offline, "send_message") as send_lan,
+                patch.object(offline, "send_message_tls") as send_tls,
+            ):
+
+                def connect_on_finalize() -> bytes:
+                    offline._reader = Mock()
+                    offline._writer = Mock()
+                    return b"\x00"
+
+                finalize.side_effect = connect_on_finalize
+                with pytest.raises(SocketException, match="Connection changed"):
+                    offline.build_send(offline_cmd)
+                send_lan.assert_not_called()
+                send_tls.assert_not_called()
+
+            # Non-blocking #1 & #2: single-control cloud_failed suppresses on_sent
+            # and synchronous writer mismatch raises SocketException.
+            device = self._make_device("23096633", 1)
+            device.set_cloud_only(True)
+            device._is_run = True
+            device._loop = loop
+            single_cb = Mock()
+
+            def sync_single_fail(
+                _dev: MideaDevice,
+                _cmd: object,
+                _query: bool,
+                _on_sent: Callable[[], None] | None,
+                *,
+                lan_only: bool = False,
+                reject_lan: bool = False,
+                on_cloud_error: Callable[[], None] | None = None,
+            ) -> None:
+                del lan_only, reject_lan
+                assert on_cloud_error is not None
+                on_cloud_error()
+
+            with patch.object(
+                MideaDevice,
+                "_build_send",
+                autospec=True,
+                side_effect=sync_single_fail,
+            ):
+                device.build_send(
+                    SubProtocolAuxHeatingSet(ProtocolVersion.V1, True),
+                    on_sent=single_cb,
+                )
+            single_cb.assert_not_called()
+
+            with pytest.raises(SocketException, match="Connection changed"):
+                live._send_bb_state(
+                    Mock(),
+                    live.make_subprotocol_message_set(),
+                    False,
+                    None,
+                )
+            with pytest.raises(SocketException, match="Connection changed"):
+                live._send_bb_single_control(
+                    Mock(),
+                    SubProtocolAuxHeatingSet(ProtocolVersion.V1, True),
+                    False,
+                    None,
+                )
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=2)
+            loop.close()
+
+    def test_bb_r4_cross_path_airflow_and_reuse(self) -> None:
+        """Cover R4 PTC supersede, explicit aux_heating, airflow, and reuse."""
+        # Astra/Neon #1: C0/02 PTC off supersedes pending aux_heat_mode.
+        dev = self._make_device("23096633", 1)
+        writer = Mock()
+        loop = Mock()
+        dev._writer = writer
+        dev._stream_loop = loop
+        full = bytearray(75)
+        full[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        full[6] = 0x01
+        full[7] = 0x80
+        full[11] = 0x03  # heat
+        full[51] = 0x41
+        full[52] = 60
+        dev.process_message(self._response(full))
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            dev.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            dev.set_attribute(DeviceAttributes.aux_heating, False)
+            for cb, *args in [
+                call.args for call in loop.call_soon_threadsafe.call_args_list
+            ]:
+                cb(*args)
+            dev.process_message(self._response(full))
+            assert dev.attributes[DeviceAttributes.aux_heating] is False
+            assert dev.attributes[DeviceAttributes.aux_heat_mode] == "off"
+            loop.call_soon_threadsafe.reset_mock()
+            dev.set_target_temperature(25.0, mode=None)
+            cb, *args = loop.call_soon_threadsafe.call_args.args
+            cb(*args)
+            assert send.call_args.args[0].body[7] == 0x80
+
+            # Astra/Neon #2: queued aux_heating=False overrides aux_heat_mode.
+            std = self._make_device("22396713", 1)
+            std._writer = writer
+            std._stream_loop = loop
+            initial = bytearray(30)
+            initial[:6] = bytearray([0xBB, 0, 0, 0, 0, ListTypes.X11])
+            initial[21:23] = bytes((1, 20))
+            std.process_message(self._response(initial))
+            std._attributes[DeviceAttributes.power] = True
+            std._attributes[DeviceAttributes.mode] = 4
+            std._attributes[DeviceAttributes.aux_heating] = False
+            loop.call_soon_threadsafe.reset_mock()
+            send.reset_mock()
+            std.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            std.set_attribute(DeviceAttributes.aux_heating, False)
+            for cb, *args in [
+                call.args for call in loop.call_soon_threadsafe.call_args_list
+            ]:
+                cb(*args)
+            assert [c.args[0].body[7] for c in send.call_args_list] == [0x40, 0x80]
+
+            # Astra/Neon #3: airflow-only models defer and merge mode/aux state.
+            for model in ("22396559", "22396563", "22396569"):
+                af = self._make_device(model, 1)
+                af._writer = writer
+                af._stream_loop = loop
+                af._attributes[DeviceAttributes.power] = True
+                af._attributes[DeviceAttributes.mode] = 4
+                af._attributes[DeviceAttributes.aux_heating] = True
+                loop.call_soon_threadsafe.reset_mock()
+                send.reset_mock()
+                af.set_attribute(DeviceAttributes.aux_heat_mode, "off")
+                af.set_target_temperature(25.0, mode=None)
+                for cb, *args in [
+                    call.args for call in loop.call_soon_threadsafe.call_args_list
+                ]:
+                    cb(*args)
+                assert [c.args[0].body[7] for c in send.call_args_list] == [0x80, 0x80]
+
+                af._attributes[DeviceAttributes.mode] = 3
+                af._attributes[DeviceAttributes.fan_speed] = 40
+                af._pending_mode_state.clear()
+                loop.call_soon_threadsafe.reset_mock()
+                send.reset_mock()
+                af.set_attribute(DeviceAttributes.mode, 4)
+                cb, *args = loop.call_soon_threadsafe.call_args.args
+                cb(*args)
+                assert send.call_args.args[0].fan_speed == 102
+
+                af.reset_init_query()
+                af._attributes[DeviceAttributes.power] = False
+                af._attributes[DeviceAttributes.mode] = 2
+                af.set_attribute(DeviceAttributes.mode, 4)
+                af.close_socket()
+                assert af.attributes[DeviceAttributes.power] is False
+                assert af.attributes[DeviceAttributes.mode] == 2
+
+            # Astra #6: queued heat -> cool refreshes capability limits to cool.
+            dev._capabilities = {
+                "temperature": {
+                    "cool": {"min": 17.0, "max": 30.0},
+                    "heat": {"min": 16.0, "max": 28.0},
+                },
+            }
+            cool = bytearray(full)
+            cool[6] = 0x00
+            cool[11] = 0x00
+            dev.reset_init_query()
+            dev.process_message(self._response(cool))
+            loop.call_soon_threadsafe.reset_mock()
+            dev.set_attribute(DeviceAttributes.mode, 4)
+            dev.set_attribute(DeviceAttributes.mode, 2)
+            for cb, *args in [
+                call.args for call in loop.call_soon_threadsafe.call_args_list
+            ]:
+                cb(*args)
+            assert dev.attributes[DeviceAttributes.mode] == 2
+            assert dev.attributes[DeviceAttributes.min_temperature] == 17.0
+            assert dev.attributes[DeviceAttributes.max_temperature] == 30.0
+
+            # Astra #7: reusing a factory command off-loop sends [4, 3].
+            loop.call_soon_threadsafe.reset_mock()
+            send.reset_mock()
+            reused = dev.make_subprotocol_message_set()
+            reused.mode = 4
+            dev.build_send(reused)
+            reused.mode = 3
+            dev.build_send(reused)
+            for cb, *args in [
+                call.args for call in loop.call_soon_threadsafe.call_args_list
+            ]:
+                cb(*args)
+            assert [c.args[0].mode for c in send.call_args_list] == [4, 3]
+
+            # Neon non-blocking #2: single-control inherit_speed does not mutate
+            # the caller's SubProtocolFreshAirSet.
+            fa_cmd = SubProtocolFreshAirSet(
+                ProtocolVersion.V1,
+                True,
+                10,
+                exhaust=False,
+                inherit_speed=True,
+            )
+            loop.call_soon_threadsafe.reset_mock()
+            dev.build_send(fa_cmd)
+            cb, *args = loop.call_soon_threadsafe.call_args.args
+            cb(*args)
+            assert fa_cmd.speed == 10
+
+            # Also cover MessageSubProtocolSet with factory_snapshot=None.
+            bare = MessageSubProtocolSet(ProtocolVersion.V1)
+            bare.bb_airflow = True
+            loop.call_soon_threadsafe.reset_mock()
+            dev.build_send(bare)
+            cb, *args = loop.call_soon_threadsafe.call_args.args
+            cb(*args)
+
+    def test_bb_r4_power_off_and_exhaust_history_rollbacks(self) -> None:
+        """Cover R4 overlapping power-off, exhaust prune, and rollback updates."""
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        def run_loop() -> None:
+            asyncio.set_event_loop(loop)
+            ready.set()
+            loop.run_forever()
+
+        thread = threading.Thread(target=run_loop, daemon=True)
+        thread.start()
+        ready.wait(timeout=2)
+
+        def drain_loop() -> None:
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result(timeout=2)
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result(timeout=2)
+
+        try:
+            dev = self._make_device("23096633", 1)
+            dev.set_cloud_only(True)
+            dev._is_run = True
+            dev._loop = loop
+            dev._capabilities = {
+                "temperature": {
+                    "cool": {"min": 17.0, "max": 30.0},
+                    "heat": {"min": 16.0, "max": 28.0},
+                },
+            }
+            full = bytearray(75)
+            full[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+            full[6] = 0x00
+            full[7] = 0x80
+            full[11] = 0x00  # cool
+            full[51] = 0x41
+            full[52] = 60
+
+            gates: list[asyncio.Event] = []
+            started: list[threading.Event] = []
+            outcomes: list[bool] = []
+
+            def setup_cloud(flags: list[bool]) -> None:
+                gates.clear()
+                started.clear()
+                outcomes.clear()
+                outcomes.extend(flags)
+                for _ in flags:
+                    gates.append(asyncio.Event())
+                    started.append(threading.Event())
+                idx = 0
+
+                async def controlled(_data: bytes) -> bytes | None:
+                    nonlocal idx
+                    mine = idx
+                    idx += 1
+                    started[mine].set()
+                    await gates[mine].wait()
+                    if outcomes[mine]:
+                        raise SocketException(f"fail {mine}")
+                    return None
+
+                dev.set_cloud_send_factory(controlled)
+
+            with patch("midealan.devices.ac.time.monotonic", return_value=100.0):
+                # Astra #4: heat A -> off B -> fail A -> cool C -> off D -> fail B.
+                dev.process_message(self._response(full))
+                setup_cloud([True, True, False, False])
+                dev.set_attribute(DeviceAttributes.mode, 4)
+                assert started[0].wait(timeout=2)
+                dev.set_attribute(DeviceAttributes.power, False)
+                assert started[1].wait(timeout=2)
+                loop.call_soon_threadsafe(gates[0].set)
+                drain_loop()
+                dev.set_attribute(DeviceAttributes.mode, 2)
+                assert started[2].wait(timeout=2)
+                loop.call_soon_threadsafe(gates[2].set)
+                drain_loop()
+                dev.set_attribute(DeviceAttributes.power, False)
+                assert started[3].wait(timeout=2)
+                loop.call_soon_threadsafe(gates[3].set)
+                drain_loop()
+                loop.call_soon_threadsafe(gates[1].set)
+                drain_loop()
+                assert DeviceAttributes.mode not in dev._pending_mode_state
+                assert dev.attributes[DeviceAttributes.mode] == 2
+
+                # Neon #4 Case A: mode=4 [ok] -> mode=1 [fail] -> power=False [ok].
+                dev.reset_init_query()
+                dev.process_message(self._response(full))
+                setup_cloud([False, True, False])
+                dev.set_attribute(DeviceAttributes.mode, 4)
+                loop.call_soon_threadsafe(gates[0].set)
+                drain_loop()
+                dev.set_attribute(DeviceAttributes.mode, 1)
+                assert started[1].wait(timeout=2)
+                dev.set_attribute(DeviceAttributes.power, False)
+                loop.call_soon_threadsafe(gates[2].set)
+                drain_loop()
+                loop.call_soon_threadsafe(gates[1].set)
+                drain_loop()
+                assert DeviceAttributes.mode not in dev._pending_mode_state
+
+                # Neon #4 Case B: mode=4 [ok] -> off [fail] -> off [ok].
+                dev.reset_init_query()
+                dev.process_message(self._response(full))
+                setup_cloud([False, True, False])
+                dev.set_attribute(DeviceAttributes.mode, 4)
+                loop.call_soon_threadsafe(gates[0].set)
+                drain_loop()
+                dev.set_attribute(DeviceAttributes.power, False)
+                assert started[1].wait(timeout=2)
+                dev.set_attribute(DeviceAttributes.power, False)
+                loop.call_soon_threadsafe(gates[2].set)
+                drain_loop()
+                loop.call_soon_threadsafe(gates[1].set)
+                drain_loop()
+                assert DeviceAttributes.mode not in dev._pending_mode_state
+
+                # Neon #4 Case C: mode=4 [ok] -> mode=1 [fail] -> off [fail].
+                dev.reset_init_query()
+                dev.process_message(self._response(full))
+                setup_cloud([False, True, True])
+                dev.set_attribute(DeviceAttributes.mode, 4)
+                loop.call_soon_threadsafe(gates[0].set)
+                drain_loop()
+                dev.set_attribute(DeviceAttributes.mode, 1)
+                assert started[1].wait(timeout=2)
+                dev.set_attribute(DeviceAttributes.power, False)
+                assert started[2].wait(timeout=2)
+                loop.call_soon_threadsafe(gates[1].set)
+                drain_loop()
+                loop.call_soon_threadsafe(gates[2].set)
+                drain_loop()
+                assert dev._pending_mode_state[DeviceAttributes.mode][0] == 4
+
+                # Astra #5: confirmed exhaust-on prunes older intake history.
+                dev.reset_init_query()
+                dev.process_message(self._response(full))
+                setup_cloud([False, False, True])
+                dev.set_attribute(DeviceAttributes.fresh_air_mode, "medium")
+                loop.call_soon_threadsafe(gates[0].set)
+                drain_loop()
+                dev.set_attribute(DeviceAttributes.fresh_air_exhaust_mode, "high")
+                loop.call_soon_threadsafe(gates[1].set)
+                drain_loop()
+                dev.set_attribute(DeviceAttributes.fresh_air_mode, "high")
+                assert started[2].wait(timeout=2)
+                exhaust_only = bytearray(full)
+                exhaust_only[51] = 0x42
+                exhaust_only[52] = 0
+                exhaust_only[53] = 80
+                dev.process_message(self._response(exhaust_only))
+                loop.call_soon_threadsafe(gates[2].set)
+                drain_loop()
+                temp = dev.make_subprotocol_message_set()
+                assert temp.body[51] == 0x02
+
+                # Astra #6: cloud heating failure restores limits & notifies.
+                dev.reset_init_query()
+                dev.process_message(self._response(full))
+                updates: list[dict[str, object]] = []
+                dev.register_update(updates.append)
+                setup_cloud([True])
+                dev.set_attribute(DeviceAttributes.mode, 4)
+                assert started[0].wait(timeout=2)
+                loop.call_soon_threadsafe(gates[0].set)
+                drain_loop()
+                assert dev.attributes[DeviceAttributes.mode] == 2
+                assert dev.attributes[DeviceAttributes.min_temperature] == 17.0
+                assert dev.attributes[DeviceAttributes.max_temperature] == 30.0
+                assert any(
+                    u.get("mode") == 2 and u.get("min_temperature") == 17.0
+                    for u in updates
+                )
+
+                # Neon #1 cloud rollback on C0/02 PTC off restores aux_heat_mode.
+                setup_cloud([False, True])
+                dev.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+                loop.call_soon_threadsafe(gates[0].set)
+                drain_loop()
+                dev.set_attribute(DeviceAttributes.aux_heating, False)
+                assert started[1].wait(timeout=2)
+                loop.call_soon_threadsafe(gates[1].set)
+                drain_loop()
+                assert dev.attributes[DeviceAttributes.aux_heating] is True
+                assert dev.attributes[DeviceAttributes.aux_heat_mode] == "aux_heat"
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=2)
+            loop.close()
+
+    def test_bb_r5_fallback_power_off_exhaust_and_dispatch_errors(self) -> None:
+        """Cover R5 cloud fallback, power-off/exhaust history, limits, errors."""
+        # Astra P1 #1 / Neon P2 #1: on-loop socketless cloud fallback
+        # (cloud_only=False) commits pending intent, cache, limits, and on_sent.
+        fallback_frames: list[bytes] = []
+
+        async def run_on_loop_fallback() -> None:
+            dev = self._make_device("23096633", 1)
+            dev._capabilities = {
+                "temperature": {
+                    "cool": {"min": 17.0, "max": 30.0},
+                    "heat": {"min": 16.0, "max": 28.0},
+                },
+            }
+            full = bytearray(75)
+            full[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+            full[6] = 0x00
+            full[7] = 0x80
+            full[11] = 0x00
+            full[51] = 0x40
+            full[52] = 0
+            dev.process_message(self._response(full))
+            updates: list[dict[str, object]] = []
+            dev.register_update(updates.append)
+
+            async def ok_cloud(data: bytes) -> bytes | None:
+                fallback_frames.append(data)
+                return None
+
+            dev.set_cloud_send_factory(ok_cloud)
+            with patch("midealan.devices.ac.time.monotonic", return_value=100.0):
+                dev.set_attribute(DeviceAttributes.fresh_air_mode, "high")
+                await asyncio.sleep(0)
+                dev.set_attribute(DeviceAttributes.mode, 4)
+                await asyncio.sleep(0)
+                dev.set_target_temperature(24.0, mode=None)
+                await asyncio.sleep(0)
+                temp_body = fallback_frames[-1][10:-1]
+                assert temp_body[6] & 0x01
+                assert temp_body[11] == 0x03
+                assert temp_body[51:54] == b"\x01\x50\x00"
+                assert dev.attributes[DeviceAttributes.min_temperature] == 16.0
+                dev.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+                await asyncio.sleep(0)
+                assert dev.attributes[DeviceAttributes.aux_heat_mode] == "aux_heat"
+                assert any(u.get("aux_heat_mode") == "aux_heat" for u in updates)
+
+        asyncio.run(run_on_loop_fallback())
+
+        # Astra P2 #6: subscriber exception during reply dispatch must not roll
+        # back a cloud write that already reached the transport.
+        async def run_subscriber_error() -> None:
+            dev = self._make_device("23096633", 1)
+            dev.set_cloud_only(True)
+            dev._is_run = True
+            full = bytearray(75)
+            full[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+            full[51] = 0x41
+            full[52] = 60
+            dev.process_message(self._response(full))
+
+            def bad_subscriber(_status: dict[str, object]) -> None:
+                raise RuntimeError("subscriber boom")
+
+            dev.register_update(bad_subscriber)
+
+            async def reply_cloud(_data: bytes) -> bytes | None:
+                return b"\xaa\x00"
+
+            dev.set_cloud_send_factory(reply_cloud)
+            with (
+                patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+                patch.object(
+                    dev,
+                    "_dispatch_decoded_message",
+                    side_effect=RuntimeError("subscriber boom"),
+                ),
+            ):
+                dev.set_attribute(DeviceAttributes.fresh_air_power, False)
+                await asyncio.sleep(0)
+                assert dev._bb_fresh_air_pending.entries[False][0] == (False, 60)
+
+        asyncio.run(run_subscriber_error())
+
+    def test_bb_r5_power_off_exhaust_factory_and_limits(self) -> None:
+        """Cover R5 power-off/exhaust history, factory PTC, and limit sync."""
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        def run_loop() -> None:
+            asyncio.set_event_loop(loop)
+            ready.set()
+            loop.run_forever()
+
+        thread = threading.Thread(target=run_loop, daemon=True)
+        thread.start()
+        ready.wait(timeout=2)
+
+        def drain_loop() -> None:
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result(timeout=2)
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result(timeout=2)
+
+        try:
+            dev = self._make_device("23096633", 1)
+            dev.set_cloud_only(True)
+            dev._is_run = True
+            dev._loop = loop
+            dev._capabilities = {
+                "temperature": {
+                    "cool": {"min": 17.0, "max": 30.0},
+                    "heat": {"min": 16.0, "max": 28.0},
+                },
+            }
+            full = bytearray(75)
+            full[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+            full[6] = 0x00
+            full[7] = 0x80
+            full[11] = 0x00
+            full[51] = 0x41
+            full[52] = 60
+
+            gates: list[asyncio.Event] = []
+            started: list[threading.Event] = []
+            outcomes: list[bool] = []
+
+            def setup_cloud(flags: list[bool]) -> None:
+                gates.clear()
+                started.clear()
+                outcomes.clear()
+                outcomes.extend(flags)
+                for _ in flags:
+                    gates.append(asyncio.Event())
+                    started.append(threading.Event())
+                idx = 0
+
+                async def controlled(_data: bytes) -> bytes | None:
+                    nonlocal idx
+                    mine = idx
+                    idx += 1
+                    started[mine].set()
+                    await gates[mine].wait()
+                    if outcomes[mine]:
+                        raise SocketException(f"fail {mine}")
+                    return None
+
+                dev.set_cloud_send_factory(controlled)
+
+            with patch("midealan.devices.ac.time.monotonic", return_value=100.0):
+                # Astra P1 #2 / Neon P2 #2: heat -> off B -> off C -> B fail -> C fail.
+                dev.process_message(self._response(full))
+                setup_cloud([False, True, True])
+                dev.set_attribute(DeviceAttributes.mode, 4)
+                loop.call_soon_threadsafe(gates[0].set)
+                drain_loop()
+                dev.set_attribute(DeviceAttributes.power, False)
+                assert started[1].wait(timeout=2)
+                dev.set_attribute(DeviceAttributes.power, False)
+                assert started[2].wait(timeout=2)
+                loop.call_soon_threadsafe(gates[1].set)
+                drain_loop()
+                loop.call_soon_threadsafe(gates[2].set)
+                drain_loop()
+                assert dev.attributes[DeviceAttributes.power] is True
+                assert dev._pending_mode_state[DeviceAttributes.mode][0] == 4
+
+                # heat -> off [ok] -> auto [fail] must not resurrect pending heat.
+                dev.reset_init_query()
+                dev.process_message(self._response(full))
+                setup_cloud([False, False, True])
+                dev.set_attribute(DeviceAttributes.mode, 4)
+                loop.call_soon_threadsafe(gates[0].set)
+                drain_loop()
+                dev.set_attribute(DeviceAttributes.power, False)
+                loop.call_soon_threadsafe(gates[1].set)
+                drain_loop()
+                dev.set_attribute(DeviceAttributes.mode, 1)
+                assert started[2].wait(timeout=2)
+                loop.call_soon_threadsafe(gates[2].set)
+                drain_loop()
+                assert DeviceAttributes.mode not in dev._pending_mode_state
+                dev.process_message(self._response(full))
+                assert dev.attributes[DeviceAttributes.mode] == 2
+
+                # Confirming power=False clears suppressed mode history.
+                dev.reset_init_query()
+                dev.process_message(self._response(full))
+                setup_cloud([False, False])
+                dev.set_attribute(DeviceAttributes.mode, 4)
+                loop.call_soon_threadsafe(gates[0].set)
+                drain_loop()
+                dev.set_attribute(DeviceAttributes.power, False)
+                loop.call_soon_threadsafe(gates[1].set)
+                drain_loop()
+                dev.process_message(self._response(full))
+                assert DeviceAttributes.mode not in dev._bb_field_history
+
+                # Astra P1 #3: hidden exhaust-on confirmation prunes intake history.
+                dev.reset_init_query()
+                dev.process_message(self._response(full))
+                setup_cloud([False, False, True])
+                dev.set_attribute(DeviceAttributes.fresh_air_mode, "medium")
+                loop.call_soon_threadsafe(gates[0].set)
+                drain_loop()
+                dev.set_attribute(DeviceAttributes.fresh_air_exhaust_mode, "high")
+                loop.call_soon_threadsafe(gates[1].set)
+                drain_loop()
+                dev.set_attribute(DeviceAttributes.fresh_air_exhaust_power, False)
+                assert started[2].wait(timeout=2)
+                exhaust_only = bytearray(full)
+                exhaust_only[51] = 0x42
+                exhaust_only[52] = 60
+                exhaust_only[53] = 80
+                dev.process_message(self._response(exhaust_only))
+                loop.call_soon_threadsafe(gates[2].set)
+                drain_loop()
+                assert dev.make_subprotocol_message_set().body[51] == 0x02
+
+                # Astra P2 #4: direct factory PTC off records aux_heat_mode="off".
+                dev.reset_init_query()
+                dev.process_message(self._response(full))
+                setup_cloud([False, False])
+                dev.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+                loop.call_soon_threadsafe(gates[0].set)
+                drain_loop()
+                ptc_off = dev.make_subprotocol_message_set()
+                ptc_off.aux_heating = False
+                dev.build_send(ptc_off)
+                loop.call_soon_threadsafe(gates[1].set)
+                drain_loop()
+                assert dev.attributes[DeviceAttributes.aux_heating] is False
+                assert dev.attributes[DeviceAttributes.aux_heat_mode] == "off"
+
+                # Neon P2 #3: single-control PTC supersede emits update_all().
+                updates: list[dict[str, object]] = []
+                dev.register_update(updates.append)
+                setup_cloud([False, False])
+                dev.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+                loop.call_soon_threadsafe(gates[0].set)
+                drain_loop()
+                dev.set_attribute(DeviceAttributes.aux_heating, False)
+                loop.call_soon_threadsafe(gates[1].set)
+                drain_loop()
+                assert any(
+                    u.get("aux_heating") is False and u.get("aux_heat_mode") == "off"
+                    for u in updates
+                )
+
+                # Astra P2 #5: aux_heat_mode, set_target_temperature(t, mode=4),
+                # and reset_init_query() refresh and publish temperature limits.
+                dev.reset_init_query()
+                dev.process_message(self._response(full))
+                updates.clear()
+                setup_cloud([False])
+                dev.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+                loop.call_soon_threadsafe(gates[0].set)
+                drain_loop()
+                assert dev.attributes[DeviceAttributes.min_temperature] == 16.0
+                dev.reset_init_query()
+                assert dev.attributes[DeviceAttributes.mode] == 2
+                assert dev.attributes[DeviceAttributes.min_temperature] == 17.0
+                assert any(u.get("min_temperature") == 17.0 for u in updates)
+                dev.process_message(self._response(full))
+                setup_cloud([False])
+                dev.set_target_temperature(23.0, mode=4)
+                loop.call_soon_threadsafe(gates[0].set)
+                drain_loop()
+                assert dev.attributes[DeviceAttributes.min_temperature] == 16.0
+                assert any(u.get("min_temperature") == 16.0 for u in updates)
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=2)
+            loop.close()
+
+    def test_bb_r6_exhaust_stale_mode_lan_handoff_and_guards(self) -> None:
+        """Cover R6 exhaust prune, stale mode, LAN handoff, and teardown."""
+        # Astra/Neon #1: confirming newer exhaust-on prunes older off/silent.
+        dev = self._make_device("23096633", 1)
+        writer = Mock()
+        loop_mock = Mock()
+        dev._writer = writer
+        dev._stream_loop = loop_mock
+        full = bytearray(75)
+        full[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        full[6] = 0x01
+        full[7] = 0x80
+        full[11] = 0x00  # cool
+        full[51] = 0x42
+        full[52] = 60
+        full[53] = 100
+        dev.process_message(self._response(full))
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ),
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            for first_attr, first_val in (
+                (DeviceAttributes.fresh_air_exhaust_power, False),
+                (DeviceAttributes.fresh_air_exhaust_mode, "silent"),
+            ):
+                dev.process_message(self._response(full))
+                loop_mock.call_soon_threadsafe.reset_mock()
+                dev.set_attribute(first_attr, first_val)
+                dev.set_attribute(DeviceAttributes.fresh_air_exhaust_mode, "high")
+                for cb, *args in [
+                    call.args for call in loop_mock.call_soon_threadsafe.call_args_list
+                ]:
+                    cb(*args)
+                confirmed = bytearray(full)
+                confirmed[53] = 80
+                dev.process_message(self._response(confirmed))
+                temp = dev.make_subprotocol_message_set()
+                assert temp.body[51:54] == b"\x02\x3c\x50"
+
+        # Astra P2 #4: non-BB AC stale C0 with fan/dry/aux must not break rollback.
+        legacy = self._make_device("12345678", 1)
+        legacy._attributes[DeviceAttributes.power] = False
+        legacy._attributes[DeviceAttributes.mode] = 2
+
+        def stale_then_fail(_cmd: object) -> None:
+            stale = bytearray(32)
+            stale[0] = 0xC0
+            stale[1] = 0x02  # cool, power off
+            stale[2] = 0x00
+            stale[3] = 60
+            stale[9] = 0x04
+            legacy.process_message(self._response(stale))
+            raise SocketException("send failed")
+
+        with (
+            patch.object(legacy, "build_send", side_effect=stale_then_fail),
+            pytest.raises(SocketException, match="send failed"),
+        ):
+            legacy.set_attribute(DeviceAttributes.mode, 4)
+        assert legacy.attributes[DeviceAttributes.power] is False
+        assert legacy.attributes[DeviceAttributes.mode] == 2
+
+        # Astra P2 #5 / Neon P2 #2: dispatch failure resolves reply_future=None.
+        async def run_malformed_cloud_reply() -> None:
+            cdev = self._make_device("23096633", 1)
+            cdev.set_cloud_only(True)
+            cdev._is_run = True
+
+            async def corrupt_reply(_data: bytes) -> bytes | None:
+                return b"\xaa\x01\x02"
+
+            cdev.set_cloud_send_factory(corrupt_reply)
+            with patch.object(
+                cdev,
+                "_dispatch_decoded_message",
+                side_effect=ValueError("bad frame"),
+            ):
+                cdev.build_send(SubProtocolQuery11(3), query=True)
+                fut = cdev._cloud_reply_future
+                assert fut is not None
+                result = await fut
+                assert result is None
+
+        asyncio.run(run_malformed_cloud_reply())
+
+        # Astra P1 #3: connect() invalidates fallback replies and clears baseline.
+        async def run_lan_handoff() -> None:
+            hdev = self._make_device("23096633", 1)
+            hdev._is_run = True
+            gate = asyncio.Event()
+
+            async def slow_cloud(_data: bytes) -> bytes | None:
+                await gate.wait()
+                return b"\xaa\x01"
+
+            hdev.set_cloud_send_factory(slow_cloud)
+            hdev._bb_unconfirmed_baseline[DeviceAttributes.mode] = 2
+            hdev._attributes[DeviceAttributes.mode] = 4
+            hdev._pending_mode_state[DeviceAttributes.mode] = (4, 100.0)
+            hdev._bb_field_history[DeviceAttributes.mode] = [(4, 100.0, 1)]
+            hdev.build_send(SubProtocolQuery11(3), query=True)
+            old_gen = hdev._cloud_send_generation
+            fake_reader = Mock()
+            fake_writer = Mock()
+            with (
+                patch(
+                    "midealan.device.asyncio.open_connection",
+                    return_value=(fake_reader, fake_writer),
+                ),
+                patch.object(hdev, "authenticate", return_value=None),
+                patch.object(hdev, "authenticate_tls", return_value=None),
+            ):
+                await hdev.connect(check_protocol=False)
+            assert hdev._cloud_send_generation > old_gen
+            assert hdev.attributes[DeviceAttributes.mode] == 2
+            assert not hdev._pending_mode_state
+            gate.set()
+            await asyncio.sleep(0)
+            assert not hdev._bb_fresh_air_pending.state_known
+
+        asyncio.run(run_lan_handoff())
+
+        # Astra P1 #2 & P2 #6: stale X11 preserves suppressed mode history across
+        # power-off failure, and raising limit subscriber cannot block close_socket.
+        loop = asyncio.new_event_loop()
+        ready = threading.Event()
+
+        def run_loop() -> None:
+            asyncio.set_event_loop(loop)
+            ready.set()
+            loop.run_forever()
+
+        thread = threading.Thread(target=run_loop, daemon=True)
+        thread.start()
+        ready.wait(timeout=2)
+
+        def drain_loop() -> None:
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result(timeout=2)
+            asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result(timeout=2)
+
+        try:
+            cdev = self._make_device("23096633", 1)
+            cdev.set_cloud_only(True)
+            cdev._is_run = True
+            cdev._loop = loop
+            cdev._capabilities = {
+                "temperature": {
+                    "cool": {"min": 17.0, "max": 30.0},
+                    "heat": {"min": 16.0, "max": 28.0},
+                },
+            }
+            cdev.process_message(self._response(full))
+            gates = [asyncio.Event(), asyncio.Event()]
+            started = [threading.Event(), threading.Event()]
+            flags = [False, True]
+            idx = 0
+
+            async def controlled(_data: bytes) -> bytes | None:
+                nonlocal idx
+                mine = idx
+                idx += 1
+                started[mine].set()
+                await gates[mine].wait()
+                if flags[mine]:
+                    raise SocketException(f"fail {mine}")
+                return None
+
+            cdev.set_cloud_send_factory(controlled)
+            with patch("midealan.devices.ac.time.monotonic", return_value=100.0):
+                cdev.set_attribute(DeviceAttributes.mode, 4)
+                loop.call_soon_threadsafe(gates[0].set)
+                drain_loop()
+                cdev.set_attribute(DeviceAttributes.power, False)
+                assert started[1].wait(timeout=2)
+                cdev.process_message(self._response(full))
+                loop.call_soon_threadsafe(gates[1].set)
+                drain_loop()
+                assert cdev.attributes[DeviceAttributes.power] is True
+                assert cdev.attributes[DeviceAttributes.mode] == 4
+                assert cdev.attributes[DeviceAttributes.min_temperature] == 16.0
+
+            # Raising subscriber during close_socket() still closes writer.
+            detached_writer = Mock()
+            cdev._writer = detached_writer
+            cdev._available = True
+
+            def raising_subscriber(status: dict[str, object]) -> None:
+                if "min_temperature" in status:
+                    raise RuntimeError("boom on reset")
+
+            cdev.register_update(raising_subscriber)
+            cdev.close_socket()
+            detached_writer.close.assert_called_once()
+            assert cdev._available is False
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=2)
+            loop.close()
+
+    def test_bb_r7_power_on_short_frame_replace_writer_and_cancel(self) -> None:
+        """Cover R7 power-on reactivate, short cloud reply, replace, cancel."""
+        # Astra P1 #1: HEAT -> OFF -> ON -> stale OFF/COOL X11 -> temp keeps HEAT.
+        dev = self._make_device("23096633", 1)
+        writer = Mock()
+        loop_mock = Mock()
+        dev._writer = writer
+        dev._stream_loop = loop_mock
+        off_cool = bytearray(75)
+        off_cool[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        off_cool[6] = 0x00
+        off_cool[7] = 0x80
+        off_cool[11] = 0x00  # cool
+        off_cool[51] = 0x41
+        off_cool[52] = 60
+        dev.process_message(self._response(off_cool))
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            dev.set_attribute(DeviceAttributes.mode, 4)
+            dev.set_attribute(DeviceAttributes.power, False)
+            dev.set_attribute(DeviceAttributes.power, True)
+            for cb, *args in [
+                call.args for call in loop_mock.call_soon_threadsafe.call_args_list
+            ]:
+                cb(*args)
+            dev.process_message(self._response(off_cool))
+            loop_mock.call_soon_threadsafe.reset_mock()
+            dev.set_target_temperature(23.0, mode=None)
+            cb, *args = loop_mock.call_soon_threadsafe.call_args.args
+            cb(*args)
+            pairs = [(c.args[0].power, c.args[0].body[11]) for c in send.call_args_list]
+            assert pairs == [(True, 3), (False, 3), (True, 3), (True, 3)]
+
+        # Astra P2 #2: real decoder short frame b"\xaa\x01\x02" yields None and
+        # does not mark cloud link live.
+        async def run_real_short_cloud_reply() -> None:
+            cdev = self._make_device("23096633", 1)
+            cdev.set_cloud_only(True)
+            cdev._is_run = True
+
+            async def short_reply(_data: bytes) -> bytes | None:
+                return b"\xaa\x01\x02"
+
+            cdev.set_cloud_send_factory(short_reply)
+            cdev.build_send(SubProtocolQuery11(3), query=True)
+            fut = cdev._cloud_reply_future
+            assert fut is not None
+            assert await fut is None
+            assert cdev._last_cloud_reply == 0.0
+
+        asyncio.run(run_real_short_cloud_reply())
+
+        # Astra P2 #3 & P2 #5: replacing live writer A with B resets pending mode
+        # and notifies subscribers of restored baseline attributes + limits.
+        async def run_replace_writer_and_notify() -> None:
+            hdev = self._make_device("23096633", 1)
+            hdev._is_run = True
+            hdev._writer = Mock()
+            hdev._reader = Mock()
+            hdev._capabilities = {
+                "temperature": {
+                    "cool": {"min": 17.0, "max": 30.0},
+                    "heat": {"min": 16.0, "max": 28.0},
+                },
+            }
+            hdev.process_message(self._response(off_cool))
+            hdev._bb_unconfirmed_baseline = {
+                DeviceAttributes.power: False,
+                DeviceAttributes.mode: 2,
+                DeviceAttributes.aux_heating: False,
+                DeviceAttributes.aux_heat_mode: "off",
+            }
+            hdev._attributes[DeviceAttributes.power] = True
+            hdev._attributes[DeviceAttributes.mode] = 4
+            hdev._attributes[DeviceAttributes.aux_heating] = True
+            hdev._attributes[DeviceAttributes.aux_heat_mode] = "aux_heat"
+            hdev._attributes[DeviceAttributes.min_temperature] = 16.0
+            hdev._pending_mode_state[DeviceAttributes.mode] = (4, 100.0)
+            hdev._bb_field_history[DeviceAttributes.mode] = [(4, 100.0, 1)]
+            updates: list[dict[str, object]] = []
+            hdev.register_update(updates.append)
+            with (
+                patch(
+                    "midealan.device.asyncio.open_connection",
+                    return_value=(Mock(), Mock()),
+                ),
+                patch.object(hdev, "authenticate", return_value=None),
+                patch.object(hdev, "authenticate_tls", return_value=None),
+            ):
+                await hdev.connect(check_protocol=False)
+            assert hdev.attributes[DeviceAttributes.power] is False
+            assert hdev.attributes[DeviceAttributes.mode] == 2
+            assert hdev.attributes[DeviceAttributes.aux_heating] is False
+            assert not hdev._pending_mode_state
+            assert any(
+                u.get("power") is False
+                and u.get("mode") == 2
+                and u.get("aux_heating") is False
+                and u.get("aux_heat_mode") == "off"
+                and u.get("min_temperature") == 17.0
+                for u in updates
+            )
+
+        asyncio.run(run_replace_writer_and_notify())
+
+        # Astra P2 #4 & Neon R7 non-blocking: CancelledError rolls back cloud
+        # heat, and a raising subscriber during rollback cannot mask cleanup.
+        async def run_cancelled_cloud_send() -> None:
+            cdev = self._make_device("23096633", 1)
+            cdev.set_cloud_only(True)
+            cdev._is_run = True
+            cdev.process_message(self._response(off_cool))
+
+            def raising_on_revert(status: dict[str, object]) -> None:
+                if status.get("mode") == 2:
+                    raise RuntimeError("subscriber boom on rollback")
+
+            cdev.register_update(raising_on_revert)
+
+            async def cancel_coro(_data: bytes) -> bytes | None:
+                raise asyncio.CancelledError
+
+            cdev.set_cloud_send_factory(cancel_coro)
+            with patch("midealan.devices.ac.time.monotonic", return_value=100.0):
+                cdev.set_attribute(DeviceAttributes.mode, 4)
+                await asyncio.sleep(0)
+            assert cdev.attributes[DeviceAttributes.power] is False
+            assert cdev.attributes[DeviceAttributes.mode] == 2
+            assert not cdev._pending_mode_state
+
+        asyncio.run(run_cancelled_cloud_send())
+
+    def test_bb_r8_truncated_bb_and_subscriber_isolation(self) -> None:
+        """Cover truncated BB reply rejection and subscriber isolation."""
+
+        # Truncated 1-byte BB reply fails check_protocol probe.
+        async def run_truncated_bb_probe() -> None:
+            cdev = self._make_device("23096633", 1)
+            cdev.set_cloud_only(True)
+            cdev._is_run = True
+            cdev._appliance_query = False
+            truncated = bytearray(
+                [0xAA, 12, 0xAC, 0, 0, 0, 0, 0, 1, MessageType.query, 0xBB, 0],
+            )
+            truncated[-1] = (256 - sum(truncated[1:-1])) & 0xFF
+
+            async def send_truncated(_data: bytes) -> bytes | None:
+                return bytes(truncated)
+
+            cdev.set_cloud_send_factory(send_truncated)
+            with pytest.raises(NoSupportedProtocol):
+                await cdev.refresh_status(check_protocol=True)
+            assert cdev._last_cloud_reply == 0.0
+
+        asyncio.run(run_truncated_bb_probe())
+
+        # Astra R8 P2 #3: raising subscriber does not close LAN writer or starve
+        # later healthy subscribers (on both LAN write and cloud rollback).
+        dev = self._make_device("23096633", 1)
+        writer = Mock()
+        loop_mock = Mock()
+        dev._writer = writer
+        dev._stream_loop = loop_mock
+        dev._capabilities = {
+            "temperature": {
+                "cool": {"min": 17.0, "max": 30.0},
+                "heat": {"min": 16.0, "max": 28.0},
+            },
+        }
+        full = bytearray(75)
+        full[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        full[6] = 0x00
+        full[7] = 0x80
+        full[11] = 0x00
+        full[51] = 0x41
+        full[52] = 60
+        dev.process_message(self._response(full))
+        healthy_updates: list[dict[str, object]] = []
+
+        def bad_subscriber(status: dict[str, object]) -> None:
+            if "min_temperature" in status or "mode" in status:
+                raise RuntimeError("subscriber boom")
+
+        dev.register_update(bad_subscriber)
+        dev.register_update(healthy_updates.append)
+        with (
+            patch.object(dev, "close_socket") as close,
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            dev.set_attribute(DeviceAttributes.mode, 4)
+            cb, *args = loop_mock.call_soon_threadsafe.call_args.args
+            cb(*args)
+            send.assert_called_once()
+            close.assert_not_called()
+            assert dev._pending_mode_state[DeviceAttributes.mode][0] == 4
+            assert any(u.get("min_temperature") == 16.0 for u in healthy_updates)
+
+        async def run_cloud_rollback_starvation() -> None:
+            cdev = self._make_device("23096633", 1)
+            cdev.set_cloud_only(True)
+            cdev._is_run = True
+            cdev._capabilities = dev._capabilities
+            cdev.process_message(self._response(full))
+            healthy_cloud: list[dict[str, object]] = []
+            cdev.register_update(bad_subscriber)
+            cdev.register_update(healthy_cloud.append)
+
+            async def fail_coro(_data: bytes) -> bytes | None:
+                raise SocketException("cloud boom")
+
+            cdev.set_cloud_send_factory(fail_coro)
+            with patch("midealan.devices.ac.time.monotonic", return_value=100.0):
+                cdev.set_attribute(DeviceAttributes.mode, 4)
+                await asyncio.sleep(0)
+            assert any(u.get("mode") == 2 for u in healthy_cloud)
+
+        asyncio.run(run_cloud_rollback_starvation())
+
+    def test_bb_truncated_frames_sync_fail_and_generation_guard(self) -> None:
+        """Cover BB truncation checks, sync failure rollback, and gen guard."""
+        captured = bytes.fromhex(
+            "aa5aac00000000000803bb5000ffff1101800000000057663200000000320001"
+            "2800007804523266000400000000000000000000000000000000000000413c64"
+            "0000002f000001e00000400003002828003000000000000046b7ef",
+        )
+        off_cool_full = bytearray(captured[10:-1])
+        off_cool_full[6] = 0x00
+        off_cool_full[7] = 0x80
+        off_cool_full[11] = 0x00
+        caps: dict[
+            str,
+            bool | int | list[str] | dict[str, dict[str, float] | bool],
+        ] = {
+            "temperature": {
+                "cool": {"min": 17.0, "max": 30.0},
+                "heat": {"min": 16.0, "max": 28.0},
+            },
+        }
+
+        # Sync cloud factory failure (OSError / CancelledError) rolls back
+        # without publishing false optimistic HEAT or holding the state lock.
+        def check_sync_fail(exc: BaseException) -> None:
+            dev = self._make_device("23096633", 1)
+            dev.set_cloud_only(True)
+            dev._is_run = True
+            dev._loop = Mock()
+            dev._capabilities = caps
+            dev.process_message(self._response(off_cool_full))
+            events: list[dict[str, object]] = []
+            unlocked: list[bool] = []
+
+            def probe(status: dict[str, object]) -> None:
+                events.append(dict(status))
+                result: list[bool] = []
+
+                def try_lock() -> None:
+                    got = dev._pending_mode_state_lock.acquire(blocking=False)
+                    if got:
+                        dev._pending_mode_state_lock.release()
+                    result.append(got)
+
+                t = threading.Thread(target=try_lock)
+                t.start()
+                t.join(timeout=2)
+                unlocked.extend(result)
+
+            def sync_boom(_data: bytes) -> Coroutine[object, object, bytes | None]:
+                raise exc
+
+            dev.register_update(probe)
+            dev.set_cloud_send_factory(sync_boom)
+            with (
+                patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+                pytest.raises(type(exc)),
+            ):
+                dev.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            assert dev.attributes[DeviceAttributes.power] is False
+            assert dev.attributes[DeviceAttributes.mode] == 2
+            assert not dev._pending_mode_state
+            assert not dev._bb_field_history
+            assert all(e.get("mode") != 4 for e in events)
+            assert all(e.get("min_temperature") != 16.0 for e in events)
+            assert all(unlocked)
+
+        check_sync_fail(OSError("sync boom"))
+        check_sync_fail(asyncio.CancelledError())
+
+        # Non-BB AC preserves synchronous cloud factory failure propagation.
+        async def run_non_bb_sync_fail() -> None:
+            ndev = self._make_device("12345678", 1)
+            ndev.set_cloud_only(True)
+            ndev._is_run = True
+            ndev._attributes[DeviceAttributes.power] = False
+            ndev._attributes[DeviceAttributes.mode] = 2
+
+            def sync_os_err(_data: bytes) -> Coroutine[object, object, bytes | None]:
+                raise OSError("non-bb boom")
+
+            ndev.set_cloud_send_factory(sync_os_err)
+            with pytest.raises(OSError, match="non-bb boom"):
+                ndev.set_attribute(DeviceAttributes.mode, 4)
+            assert ndev.attributes[DeviceAttributes.power] is False
+            assert ndev.attributes[DeviceAttributes.mode] == 2
+            assert not ndev._pending_mode_state
+
+        asyncio.run(run_non_bb_sync_fail())
+
+        # Truncated BB frames reject across cloud, TLS, and classic LAN.
+        async def run_cloud_probe(length: int, msg_type: int) -> None:
+            cdev = self._make_device("23096633", 1)
+            cdev.set_cloud_only(True)
+            cdev._is_run = True
+            cdev._appliance_query = False
+            frame = bytearray(captured[:length])
+            if len(frame) > 9:
+                frame[9] = msg_type
+
+            async def send_reply(_data: bytes) -> bytes | None:
+                return bytes(frame)
+
+            cdev.set_cloud_send_factory(send_reply)
+            if length < len(captured):
+                with pytest.raises(NoSupportedProtocol):
+                    await cdev.refresh_status(check_protocol=True)
+                assert cdev._last_cloud_reply == 0.0
+                assert cdev._bb_fresh_air_pending.state_known is False
+            else:
+                await cdev.refresh_status(check_protocol=True)
+                assert cdev._last_cloud_reply > 0.0
+                assert cdev._bb_fresh_air_pending.state_known is True
+
+        for length, msg_type in (
+            (11, 0x03),
+            (31, 0x03),
+            (32, 0x03),
+            (32, 0x04),
+            (32, 0x06),
+            (67, 0x03),
+            (91, 0x03),
+        ):
+            asyncio.run(run_cloud_probe(length, msg_type))
+
+        for length in (11, 12, 67):
+            classic_dev = self._make_device("23096633", 1)
+            classic_dev._appliance_query = False
+            fake_msg = bytearray(64)
+            fake_msg[4] = 56 + 64
+            with (
+                patch.object(
+                    classic_dev,
+                    "fetch_v2_message",
+                    return_value=([bytes(fake_msg)], b""),
+                ),
+                patch.object(
+                    classic_dev._security,
+                    "aes_decrypt",
+                    return_value=bytearray(captured[:length]),
+                ),
+            ):
+                assert classic_dev.parse_message(b"raw") == MessageResult.PADDING
+            assert classic_dev._bb_fresh_air_pending.state_known is False
+
+        tls_dev = self._make_device("23096633", 1)
+        tls_dev._tls_enabled = True
+        tls_dev._appliance_query = False
+        tls_parsed = Mock(
+            msg_type=next(iter(TLS_DATA_TRANSMIT_TYPES)),
+            body=captured[:67],
+        )
+        tls_dev._tls_codec = Mock(decode=Mock(return_value=tls_parsed))
+        tls_frame = bytearray(TLS_MIN_FRAME_LENGTH)
+        tls_frame[0] = 0x5A
+        tls_frame[1] = 0x5A
+        tls_frame[4] = TLS_MIN_FRAME_LENGTH
+        assert tls_dev._parse_tls_message(bytes(tls_frame)) == MessageResult.PADDING
+        assert tls_dev._bb_fresh_air_pending.state_known is False
+
+        # Stale cloud generation rejected under lock after close_socket().
+        gdev = self._make_device("23096633", 1)
+        gdev.set_cloud_only(True)
+        gdev._is_run = True
+        gen_before = gdev._cloud_send_generation
+        gdev.close_socket()
+        assert (
+            gdev._dispatch_decoded_message(
+                captured,
+                expected_generation=gen_before,
+            )
+            is False
+        )
+        assert gdev._bb_fresh_air_pending.state_known is False
+        assert gdev._last_cloud_reply == 0.0
+
+    def test_bb_transient_x11_probe_failure_recovers_without_reconnect(self) -> None:
+        """Transient X11 failure during probe must not blacklist X11."""
+        captured = bytes.fromhex(
+            "aa5aac00000000000803bb5000ffff1101800000000057663200000000320001"
+            "2800007804523266000400000000000000000000000000000000000000413c64"
+            "0000002f000001e00000400003002828003000000000000046b7ef",
+        )
+        x10_reply = bytes.fromhex(_BB_QUERY_10_REPLY)
+        x30_body = bytearray(bytes.fromhex(_BB_QUERY_30_REPLY)[10:-1])
+        x30_body[1] = len(x30_body)
+        x30_reply = bytes(self._response(x30_body))
+
+        async def run_partial_probe_recovery() -> None:
+            cdev = self._make_device("23096633", 1)
+            cdev.set_cloud_only(True)
+            cdev._is_run = True
+            cdev._appliance_query = False
+            cdev._used_subprotocol = True
+            x11_attempts = 0
+            x11_state = {"online": False}
+            sent_subtypes: list[int] = []
+
+            async def send_cloud(data: bytes) -> bytes | None:
+                nonlocal x11_attempts
+                # Outer frame: header (10B) + AA subprotocol request body.
+                subtype = data[15] if len(data) > 15 and data[10] == 0xAA else -1
+                sent_subtypes.append(subtype)
+                if subtype == 0x10:
+                    return x10_reply
+                if subtype == 0x30:
+                    return x30_reply
+                if subtype == 0x11:
+                    x11_attempts += 1
+                    return captured if x11_state["online"] else None
+                return None
+
+            cdev.set_cloud_send_factory(send_cloud)
+            with patch("midealan.device.QUERY_TIMEOUT", 0.01):
+                await cdev.refresh_status(check_protocol=True)
+            assert x11_attempts == 2
+            assert "SubProtocolQuery11" not in cdev._unsupported_protocol
+
+            def is_ready() -> bool:
+                return cdev._bb_fresh_air_pending.state_known
+
+            assert not is_ready()
+
+            # Restore X11 and verify recovery refresh enables X20 writes.
+            x11_state["online"] = True
+            await cdev.refresh_status()
+            assert is_ready()
+            sent_subtypes.clear()
+            with patch("midealan.devices.ac.time.monotonic", return_value=100.0):
+                cdev.set_attribute(DeviceAttributes.power, False)
+                await asyncio.sleep(0)
+                cdev.set_attribute(DeviceAttributes.mode, 4)
+                await asyncio.sleep(0)
+            assert sent_subtypes.count(0x20) == 2
+
+        asyncio.run(run_partial_probe_recovery())
+
+    def test_bb_model_layout_registry_invariants(self) -> None:
+        """Every BB fresh-air model must declare the matching control layout."""
+        for model_key, caps in AC_MODEL_CAPABILITIES.items():
+            if caps.has_bb_fresh_air:
+                assert caps.bb_control_layout == BBControlLayout.AC_23096633_V1, (
+                    model_key
+                )
+            else:
+                assert caps.bb_control_layout == BBControlLayout.LEGACY_37, model_key
+
+    @pytest.mark.parametrize(
+        ("model", "subtype"),
+        [("23096633", 1), ("22396559", 1), ("22396713", 1)],
+    )
+    def test_bb_state_preservation_reset_and_writer_isolation(
+        self,
+        model: str,
+        subtype: int,
+    ) -> None:
+        """Reconnect resets and writer switches isolate pending BB state."""
+        device = self._make_device(model, subtype)
+        writer_a = Mock()
+        writer_b = Mock()
+        device._writer = writer_a
+
+        if device._model_capabilities.has_bb_wired_follow_me:
+            device._bb_wired_follow_me.record(writer_a, "follow_me", True, 5.0, 100.0)
+            assert device._bb_wired_follow_me.get(writer_b, "follow_me", 100.0) is None
+        if device._model_capabilities.has_bb_airflow:
+            device._bb_airflow_pending.record(
+                writer_a,
+                DeviceAttributes.swing_vertical,
+                (True, 0),
+                5.0,
+                100.0,
+            )
+            assert (
+                device._bb_airflow_pending.get(
+                    writer_b,
+                    DeviceAttributes.swing_vertical,
+                    100.0,
+                )
+                is None
+            )
+        if device._model_capabilities.has_standard_bb_fresh_air:
+            device._bb_standard_fresh_air.mark_known(writer_a)
+            device._bb_standard_fresh_air.record(
+                writer_a,
+                "fresh_air",
+                (True, 80),
+                5.0,
+                100.0,
+            )
+            assert device._bb_standard_fresh_air.is_known(writer_b) is False
+            assert (
+                device._bb_standard_fresh_air.get(writer_b, "fresh_air", 100.0) is None
+            )
+            stale = bytearray(30)
+            stale[:6] = bytearray([0xBB, 0, 0, 0, 0, ListTypes.X11])
+            stale[21:23] = bytes((0, 20))
+            device._writer = writer_b
+            status = device.process_message(self._response(stale))
+            assert status[DeviceAttributes.fresh_air_power] is False
+            assert not device._bb_standard_fresh_air.entries
+            device._writer = writer_a
+        if device._model_capabilities.has_bb_fresh_air:
+            device._bb_fresh_air_pending.mark_known(writer_a)
+            device._bb_fresh_air_pending.record(writer_a, False, (True, 60), 5.0, 100.0)
+            assert device._bb_fresh_air_pending.is_known(writer_b) is False
+        if device._model_capabilities.has_bb_ptc_single_control:
+            device._bb_aux_heating_pending.record(writer_a, "ptc", True, 5.0, 100.0)
+            assert device._bb_aux_heating_pending.get(writer_b, "ptc", 100.0) is None
+
+        device._set_pending_mode_state(4)
+        device.reset_init_query()
+        assert not device._pending_mode_state
+        for tracker in (
+            device._bb_wired_follow_me,
+            device._bb_airflow_pending,
+            device._bb_standard_fresh_air,
+            device._bb_fresh_air_pending,
+            device._bb_aux_heating_pending,
+        ):
+            assert tracker.writer is None
+            assert not tracker.entries
+            assert tracker.state_known is False
+            assert tracker.state_writer is None
+
+    def test_standard_bb_fresh_air_live_off_loop_and_speed_inheritance(self) -> None:
+        """Unknown standard fresh-air rejects safely off-loop and keeps speed."""
+        device = self._make_device("22396713", 1)
+        writer = Mock()
+        loop = Mock()
+        device._writer = writer
+        device._stream_loop = loop
+        device._attributes[DeviceAttributes.power] = False
+        device._attributes[DeviceAttributes.mode] = 2
+
+        with (
+            patch.object(device, "close_socket") as close,
+            pytest.raises(MideaLanError, match="Fresh-air state is unknown"),
+        ):
+            device.set_attribute(DeviceAttributes.mode, 4)
+        close.assert_not_called()
+        loop.call_soon_threadsafe.assert_not_called()
+        assert device.attributes[DeviceAttributes.power] is False
+        assert device.attributes[DeviceAttributes.mode] == 2
+        assert not device._pending_mode_state
+
+        # Pending expiring while queued skips without closing the socket or
+        # leaking optimistic heating state into the next fresh-air write.
+        initial = bytearray(30)
+        initial[:6] = bytearray([0xBB, 0, 0, 0, 0, ListTypes.X11])
+        initial[21:23] = bytes((1, 20))
+        with (
+            patch.object(device, "close_socket") as close,
+            patch.object(device, "queue_refresh") as refresh,
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0) as clock,
+        ):
+            device._bb_standard_fresh_air.record(
+                writer,
+                "fresh_air",
+                (True, 80),
+                5.0,
+                100.0,
+            )
+            device.set_attribute(DeviceAttributes.mode, 4)
+            cb, *args = loop.call_soon_threadsafe.call_args.args
+            clock.return_value = 106.0
+            cb(*args)
+            close.assert_not_called()
+            refresh.assert_called_once()
+            assert not device._pending_mode_state
+            assert device.attributes[DeviceAttributes.power] is False
+            assert device.attributes[DeviceAttributes.mode] == 2
+            device.set_attribute(DeviceAttributes.fresh_air_power, False)
+            cb2, *args2 = loop.call_soon_threadsafe.call_args.args
+            cb2(*args2)
+            assert (send.call_args.args[0].power, send.call_args.args[0].mode) == (
+                False,
+                2,
+            )
+
+        # Ignored initial mismatch report on writer B must not mark writer B
+        # ready and expose writer A's stale fresh-air attributes after expiry.
+        writer_b = Mock()
+        device.process_message(self._response(initial))
+        device.close_socket()
+        device._writer = writer_b
+        device._stream_loop = None
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ),
+            patch("midealan.devices.ac.time.monotonic", return_value=200.0) as clock,
+        ):
+            device.set_attribute(DeviceAttributes.fresh_air_mode, "high")
+            mismatch = bytearray(initial)
+            mismatch[21:23] = bytes((0, 60))
+            status = device.process_message(self._response(mismatch))
+            assert DeviceAttributes.fresh_air_power not in status
+            assert device._bb_standard_fresh_air.is_known(writer_b) is False
+            clock.return_value = 206.0
+            with pytest.raises(MideaLanError, match="Fresh-air state is unknown"):
+                device.set_target_temperature(23.0, None)
+        device._writer = writer
+        device._stream_loop = loop
+
+        # Queued high -> power=False -> power=True -> temp keeps speed 80.
+        loop.call_soon_threadsafe.reset_mock()
+        device.process_message(self._response(initial))
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            device.set_attribute(DeviceAttributes.fresh_air_mode, "high")
+            device.set_attribute(DeviceAttributes.fresh_air_power, False)
+            device.set_attribute(DeviceAttributes.fresh_air_power, True)
+            device.set_target_temperature(23.0, None)
+            for cb, *args in [
+                call.args for call in loop.call_soon_threadsafe.call_args_list
+            ]:
+                cb(*args)
+
+        assert [
+            bytes(call.args[0]._subprotocol_body[15:17]) for call in send.call_args_list
+        ] == [bytes((1, 80)), bytes((0, 80)), bytes((1, 80)), bytes((1, 80))]
+
+        # Direct speed=0 / unknown mode also mark inherit_speed.
+        assert (
+            device.make_standard_bb_fresh_air_set(
+                DeviceAttributes.fresh_air_fan_speed,
+                0,
+            ).standard_fresh_air_inherit_speed
+            is True
+        )
+        assert (
+            device.make_standard_bb_fresh_air_set(
+                DeviceAttributes.fresh_air_mode,
+                "unknown",
+            ).standard_fresh_air_inherit_speed
+            is True
+        )
+        # Reconnect resets state_known and keeps writer B untouched.
+        device.close_socket()
+        assert device._bb_standard_fresh_air.state_known is False
+        assert not device._pending_mode_state
+
+    def test_bb_wired_follow_me_failure_and_composition_with_standard_fresh_air(
+        self,
+    ) -> None:
+        """Failed wired Follow Me writes never stick; BB axes compose atomically."""
+        device = self._make_device("23096633", 1)
+        writer = Mock()
+        device._writer = writer
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=ConnectionResetError,
+            ),
+            pytest.raises(ConnectionResetError),
+        ):
+            device.set_attribute(DeviceAttributes.follow_me, True)
+        assert not device._bb_wired_follow_me.entries
+
+        with patch.object(
+            MideaDevice,
+            "_build_send",
+            side_effect=self._confirm_central_airflow_send,
+        ):
+            device.set_attribute(DeviceAttributes.follow_me, True)
+        assert device._bb_wired_follow_me.entries["follow_me"][0] is True
+
+        # Offline callbacks invoke caller on_sent with the lock released.
+        lock_observed: list[bool] = []
+
+        def probe_lock() -> None:
+            acquired = [False]
+
+            def probe() -> None:
+                got = device._pending_mode_state_lock.acquire(blocking=False)
+                acquired[0] = got
+                if got:
+                    device._pending_mode_state_lock.release()
+
+            t = threading.Thread(target=probe)
+            t.start()
+            t.join(timeout=2)
+            lock_observed.append(acquired[0])
+
+        def invoke_on_sent(
+            _device: MideaDevice,
+            _cmd: object,
+            _query: bool = False,
+            on_sent: Callable[[], None] | None = None,
+        ) -> None:
+            if on_sent is not None:
+                on_sent()
+
+        device._writer = None
+        with patch.object(
+            MideaDevice,
+            "build_send",
+            autospec=True,
+            side_effect=invoke_on_sent,
+        ):
+            device.build_send(
+                SubProtocolWiredFollowMeSet(ProtocolVersion.V1, True),
+                on_sent=probe_lock,
+            )
+        std_dev = self._make_device("22396713", 1)
+        std_cmd = std_dev.make_standard_bb_fresh_air_set(
+            DeviceAttributes.fresh_air_power,
+            True,
+        )
+        std_lock_observed: list[bool] = []
+
+        def probe_std_lock() -> None:
+            acquired = [False]
+
+            def probe() -> None:
+                got = std_dev._pending_mode_state_lock.acquire(blocking=False)
+                acquired[0] = got
+                if got:
+                    std_dev._pending_mode_state_lock.release()
+
+            t = threading.Thread(target=probe)
+            t.start()
+            t.join(timeout=2)
+            std_lock_observed.append(acquired[0])
+
+        with patch.object(
+            MideaDevice,
+            "build_send",
+            autospec=True,
+            side_effect=invoke_on_sent,
+        ):
+            std_dev.build_send(std_cmd, on_sent=probe_std_lock)
+        assert lock_observed == [True]
+        assert std_lock_observed == [True]
+
+        # Synthetic combined BB capability composes all LEGACY_37 axes in one write.
+        combined = self._make_device("22396713", 1)
+        combined._writer = writer
+        combined._model_capabilities = ACModelCapabilities(
+            uses_bb_protocol=True,
+            has_bb_wired_follow_me=True,
+            has_bb_airflow=True,
+            has_standard_bb_fresh_air=True,
+        )
+        combined._bb_wired_follow_me.record(writer, "follow_me", True, 5.0, 100.0)
+        combined._bb_airflow_pending.record(
+            writer,
+            DeviceAttributes.swing_vertical,
+            (True, 0),
+            5.0,
+            100.0,
+        )
+        combined._bb_standard_fresh_air.mark_known(writer)
+        with (
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+        ):
+            combined.set_attribute(DeviceAttributes.fresh_air_mode, "high")
+        sent = send.call_args.args[0]
+        assert isinstance(sent, MessageSubProtocolSet)
+        assert sent.body[10] & 0x40
+        assert sent.body[7] & 0x03
+        assert sent._subprotocol_body[15:17] == bytes((1, 80))
+        assert combined._bb_standard_fresh_air.entries["fresh_air"][0] == (True, 80)
+
+        # Unrelated non-BB frame leaves wired Follow Me pending intact.
+        non_bb = bytearray(32)
+        non_bb[0] = 0xC0
+        combined.process_message(self._response(non_bb))
+        assert "follow_me" in combined._bb_wired_follow_me.entries
+        # Writer mismatch on BB frame leaves wired Follow Me pending intact.
+        combined._writer = Mock()
+        bb_reply = bytearray(75)
+        bb_reply[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        combined.process_message(self._response(bb_reply))
+        assert "follow_me" in combined._bb_wired_follow_me.entries
+        # Matching writer BB frame without pending entry is a no-op.
+        combined._bb_wired_follow_me.entries.clear()
+        combined._bb_wired_follow_me.writer = combined._writer
+        combined.process_message(self._response(bb_reply))
+        assert not combined._bb_wired_follow_me.entries
 
     def test_wind_angle_and_rate_select_properties(self) -> None:
         """Test wind angle and rate select option lists."""
@@ -3887,10 +7823,10 @@ class TestMideaACDevice:
         ):
             device.set_swing(True, True)
             device.process_message(self._response(body))
-            assert set(device._pending_bb_airflow) == {vertical, horizontal}
+            assert set(device._bb_airflow_pending.entries) == {vertical, horizontal}
             body[7] = 0x03
             device.process_message(self._response(body))
-            assert set(device._pending_bb_airflow) == {horizontal}
+            assert set(device._bb_airflow_pending.entries) == {horizontal}
 
             send.side_effect = ConnectionResetError
             with pytest.raises(ConnectionResetError):
@@ -3903,7 +7839,7 @@ class TestMideaACDevice:
             device.set_target_temperature(22.5, None)
             assert send.call_args.args[0].body[7] & 0x0F == 0x03
             device.process_message(self._response(body))
-            assert not device._pending_bb_airflow
+            assert not device._bb_airflow_pending.entries
 
     def test_central_airflow_queued_write_refreshes_shared_flags(self) -> None:
         """A queued swing write must not restart fresh air after an X20 update."""

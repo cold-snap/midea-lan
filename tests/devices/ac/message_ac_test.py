@@ -22,6 +22,7 @@ from midealan.devices.ac.message import (
     PROPERTIES_TAGS,
     SMART_DRY_MIN_LENGTH,
     A5Body,
+    BBControlLayout,
     CapabilitiesQuery,
     CapabilityBody,
     CapabilityTag,
@@ -49,6 +50,7 @@ from midealan.devices.ac.message import (
     PropertiesSet,
     StateQuery,
     StateSet,
+    SubProtocolAuxHeatingSet,
     SubProtocolBody,
     SubProtocolFreshAirSet,
     SubProtocolQuery10,
@@ -1088,6 +1090,37 @@ class TestSubProtocolFreshAirSet:
         assert message.body.hex() == expected
 
 
+class TestSubProtocolAuxHeatingSet:
+    """Test BB auxiliary heating (PTC) single-control commands."""
+
+    @pytest.mark.parametrize(
+        ("enabled", "expected"),
+        [
+            (
+                True,
+                (
+                    "aa6800ffffc0000101000000000000000001c0025400000101"
+                    + "00" * 76
+                    + "e80c21"
+                ),
+            ),
+            (
+                False,
+                (
+                    "aa6800ffffc0000101000000000000000001c0025400000100"
+                    + "00" * 76
+                    + "e99a93"
+                ),
+            ),
+        ],
+    )
+    def test_command_body(self, enabled: bool, expected: str) -> None:
+        """Test exact PTC single-control command bytes verified on 23096633."""
+        message = SubProtocolAuxHeatingSet(ProtocolVersion.V1, enabled)
+
+        assert message.body.hex() == expected
+
+
 class TestMessageSubProtocolSet:
     """Test Message Sub Protocol Set."""
 
@@ -1191,6 +1224,48 @@ class TestMessageSubProtocolSet:
 
         msg.wired_follow_me = True
         assert msg.body[10] == 0x49
+
+    @pytest.mark.parametrize(
+        ("intake_power", "intake_speed", "exhaust_power", "exhaust_speed", "flags"),
+        [
+            (True, 60, False, 100, 0x01),
+            (False, 60, True, 80, 0x02),
+            (True, 40, True, 100, 0x03),
+            (False, 60, False, 80, 0x00),
+            (True, 300, False, -5, 0x01),
+        ],
+    )
+    def test_sub_protocol_set_encodes_bb_fresh_air_90_byte_layout(
+        self,
+        intake_power: bool,
+        intake_speed: int,
+        exhaust_power: bool,
+        exhaust_speed: int,
+        flags: int,
+    ) -> None:
+        """Encode 90-byte 23096633 payload with fresh-air state and ptc_mode=1."""
+        msg = MessageSubProtocolSet(protocol_version=ProtocolVersion.V1)
+        assert msg.control_layout == BBControlLayout.LEGACY_37
+        assert msg.bb_fresh_air is False
+        msg.bb_fresh_air = True
+        assert vars(msg)["control_layout"] == BBControlLayout.AC_23096633_V1
+        msg.bb_fresh_air_power = intake_power
+        msg.bb_fresh_air_fan_speed = intake_speed
+        msg.bb_fresh_air_exhaust_power = exhaust_power
+        msg.bb_fresh_air_exhaust_speed = exhaust_speed
+
+        body = msg.body
+        assert len(body) == 98
+        assert body[1] == 98
+        assert body[6 + 15 : 6 + 17] == bytes((1, 1))
+        assert body[6 + 36] == 0x08
+        # Bit 6 (new_wind_model_timer_effect) must stay clear on regular writes.
+        assert body[6 + 45] == flags
+        assert body[6 + 46] == max(0, min(intake_speed, 255))
+        assert body[6 + 47] == max(0, min(exhaust_speed, 255))
+        assert body[6 + 81] == 0x40
+        assert calculate(body[:-1]) == 0
+        assert MessageBase.checksum(body[:-1]) == body[-1]
 
 
 class TestMessageSet:
@@ -3493,7 +3568,8 @@ class TestMessageACResponse:
     def test_message_query_bb_0x11_fresh_air(self) -> None:
         """Test BB basic status parses independent intake and exhaust airflow."""
         self.header[9] = 0x03
-        body = bytearray(56)
+        # 6-byte BB header + 48-byte payload + inner CRC8/checksum + outer checksum.
+        body = bytearray(57)
         body[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
         body[51] = 0x03
         body[52] = 60
@@ -3539,6 +3615,46 @@ class TestMessageACResponse:
         assert response.bb_fresh_air_exhaust_power is False
         assert hasattr(response, "bb_fresh_air_exhaust_speed")
         assert response.bb_fresh_air_exhaust_speed == 100
+
+    @pytest.mark.parametrize(
+        ("payload_len", "should_parse"),
+        [(46, False), (47, False), (48, True)],
+    )
+    def test_bb_0x11_short_frame_skips_fresh_air_trailer(
+        self,
+        payload_len: int,
+        should_parse: bool,
+    ) -> None:
+        """Require inner CRC8 and checksum bytes beyond index 47."""
+        bb_body = bytearray(
+            [0xBB, 6 + 2 + payload_len, 0x00, 0xFF, 0xFF, ListTypes.X11],
+        )
+        payload = bytearray(payload_len)
+        payload[45] = 0x03
+        if payload_len > 46:
+            payload[46] = 60
+        if payload_len > 47:
+            payload[47] = 80
+        bb_body.extend(payload)
+        bb_body.append(calculate(bb_body))
+        bb_body.append(MessageBase.checksum(bb_body))
+        if payload_len == 47:
+            # Confirm the inner CRC byte sits at payload index 47 and is non-zero.
+            assert bb_body[6 + 47] != 0
+
+        header = bytearray([0xAA, 10 + len(bb_body), 0xAC, 0, 0, 0, 0, 0, 8, 3])
+        frame = header + bb_body
+        frame.append(MessageBase.checksum(frame[1:]))
+
+        response = MessageACResponse(frame)
+        assert hasattr(response, "bb_fresh_air_power") is should_parse
+        assert hasattr(response, "bb_fresh_air_exhaust_speed") is should_parse
+        if should_parse:
+            parsed = vars(response)
+            assert parsed["bb_fresh_air_power"] is True
+            assert parsed["bb_fresh_air_fan_speed"] == 60
+            assert parsed["bb_fresh_air_exhaust_power"] is True
+            assert parsed["bb_fresh_air_exhaust_speed"] == 80
 
     def test_captured_bb_0x11_humidify_response(self) -> None:
         """Test a captured X11 response with humidify on and off at 50% target."""

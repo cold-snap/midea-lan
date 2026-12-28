@@ -1,7 +1,9 @@
 """Midea lan AC device."""
 
+import copy
 import json
 import logging
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -10,11 +12,16 @@ from threading import RLock
 from typing import TYPE_CHECKING, Any, ClassVar, Unpack, cast
 
 from midealan.const import MAX_BYTE_VALUE, DeviceType
-from midealan.device import MideaDevice, MideaDeviceInitKwargs, _running_loop
-from midealan.exceptions import MideaLanError
+from midealan.device import (
+    MideaDevice,
+    MideaDeviceInitKwargs,
+    _running_loop,
+)
+from midealan.exceptions import MideaLanError, SocketException
 from midealan.message import (
     ListTypes,
     MessageRequest,
+    MessageResponse,
     MessageType,
     ToshibaFrame,
     ToshibaMessageRequest,
@@ -28,10 +35,12 @@ from .message import (
     AIR_RECORD_SPEED_INDEX,
     AIR_RECORD_SPEEDS,
     BB_AIRFLOW_DIRECTION_CODES,
+    BB_MIN_BODY_LENGTH,
     BB_STANDARD_FRESH_AIR_DEFAULT_SPEED,
     BB_STANDARD_FRESH_AIR_OFF,
     BB_STANDARD_FRESH_AIR_ON,
     BB_WIRED_FOLLOW_ME_MASK,
+    BBControlLayout,
     CapabilitiesAdditionalQuery,
     CapabilitiesQuery,
     CapabilityTag,
@@ -54,6 +63,7 @@ from .message import (
     PropertiesSet,
     StateQuery,
     StateSet,
+    SubProtocolAuxHeatingSet,
     SubProtocolFreshAirSet,
     SubProtocolQuery,
     SubProtocolQuery10,
@@ -75,6 +85,146 @@ PENDING_MODE_STATE_TIMEOUT = 5.0
 WIRED_FOLLOW_ME_WRITE_GRACE_PERIOD = 5.0
 BB_AIRFLOW_WRITE_GRACE_PERIOD = 5.0
 BB_STANDARD_FRESH_AIR_WRITE_GRACE_PERIOD = 5.0
+BB_FRESH_AIR_WRITE_GRACE_PERIOD = 5.0
+MIDEA_FRAME_START = 0xAA
+BB_AUX_HEATING_WRITE_GRACE_PERIOD = 5.0
+
+
+class _BBStateNotReadyError(MideaLanError):
+    """Raised when required BB status has not been confirmed on this writer."""
+
+
+class _BBPendingTracker[K, V]:
+    """Writer-scoped pending BB command intent and readiness flag."""
+
+    def __init__(self, *, allow_offline: bool = False) -> None:
+        self.writer: StreamWriter | None = None
+        self.entries: dict[K, tuple[V, float, int]] = {}
+        self.state_known = False
+        self.state_writer: StreamWriter | None = None
+        self._seq = 0
+        self._history: dict[K, list[tuple[V, float, int]]] = {}
+        self._allow_offline = allow_offline
+
+    def reset(self) -> None:
+        """Clear pending writes and connection readiness after reconnect."""
+        self.writer = None
+        self.entries.clear()
+        self._history.clear()
+        self.state_known = False
+        self.state_writer = None
+
+    def is_known(self, writer: "StreamWriter | None") -> bool:
+        """Return whether status has been confirmed on the active writer."""
+        return self.state_known and self.state_writer is writer
+
+    def mark_known(self, writer: "StreamWriter | None") -> bool:
+        """Mark status confirmed on writer; return False if writer changed."""
+        self.state_known = True
+        self.state_writer = writer
+        if self.writer is not writer:
+            self.entries.clear()
+            self._history.clear()
+            self.writer = writer
+            return False
+        return True
+
+    def matches_writer(
+        self,
+        writer: "StreamWriter | None",
+        *,
+        allow_offline: bool = False,
+    ) -> bool:
+        """Return whether pending entries belong to writer."""
+        return self.writer is writer and (
+            self._allow_offline or allow_offline or writer is not None
+        )
+
+    def active_entries(
+        self,
+        writer: "StreamWriter | None",
+        *,
+        allow_offline: bool = False,
+    ) -> dict[K, tuple[V, float, int]]:
+        """Return pending entries scoped to the active writer."""
+        return (
+            self.entries
+            if self.matches_writer(writer, allow_offline=allow_offline)
+            else {}
+        )
+
+    def get(
+        self,
+        writer: "StreamWriter | None",
+        key: K,
+        now: float,
+        *,
+        allow_offline: bool = False,
+    ) -> V | None:
+        """Return unexpired pending intent for key on the active writer."""
+        entry = self.active_entries(writer, allow_offline=allow_offline).get(key)
+        if entry is not None and now < entry[1]:
+            return entry[0]
+        return None
+
+    def record(
+        self,
+        writer: "StreamWriter | None",
+        key: K,
+        value: V,
+        grace_period: float,
+        now: float,
+    ) -> int:
+        """Store pending intent on writer with a monotonic sequence number."""
+        if self.writer is not writer:
+            self.entries.clear()
+            self._history.clear()
+            self.writer = writer
+        self._seq += 1
+        entry = (value, now + grace_period, self._seq)
+        self.entries[key] = entry
+        history = [item for item in self._history.get(key, ()) if now < item[1]]
+        history.append(entry)
+        self._history[key] = history
+        return self._seq
+
+    def pop(self, key: K) -> None:
+        """Remove a confirmed or expired key along with its rollback history."""
+        self.entries.pop(key, None)
+        self._history.pop(key, None)
+
+    def history_for(self, key: K) -> tuple[tuple[V, float, int], ...]:
+        """Return recorded entries for key in submission order."""
+        return tuple(self._history.get(key, ()))
+
+    def prune_before(self, key: K, cutoff_seq: int) -> None:
+        """Remove history entries for key older than cutoff_seq."""
+        history = self._history.get(key)
+        if not history:
+            return
+        remaining = [entry for entry in history if entry[2] >= cutoff_seq]
+        if remaining:
+            self._history[key] = remaining
+            self.entries[key] = remaining[-1]
+        else:
+            self._history.pop(key, None)
+            self.entries.pop(key, None)
+
+    def rollback_seq(self, key: K, committed_seq: int | None) -> None:
+        """Remove committed_seq and expose the newest surviving entry."""
+        if committed_seq is None:
+            return
+        history = self._history.get(key)
+        if not history:
+            return
+        remaining = [entry for entry in history if entry[2] != committed_seq]
+        if remaining:
+            self._history[key] = remaining
+            self.entries[key] = remaining[-1]
+        else:
+            self._history.pop(key, None)
+            self.entries.pop(key, None)
+
 
 ACQuery = (
     SubProtocolQuery
@@ -240,6 +390,14 @@ BB_AIRFLOW_AXES = (
     (DeviceAttributes.swing_vertical, DeviceAttributes.wind_ud_angle),
     (DeviceAttributes.swing_horizontal, DeviceAttributes.wind_lr_angle),
 )
+BB_FRESH_AIR_AXES = (
+    (False, DeviceAttributes.fresh_air_power, DeviceAttributes.fresh_air_fan_speed),
+    (
+        True,
+        DeviceAttributes.fresh_air_exhaust_power,
+        DeviceAttributes.fresh_air_exhaust_speed,
+    ),
+)
 
 
 @dataclass(frozen=True)
@@ -248,6 +406,7 @@ class ACModelCapabilities:
 
     attributes: frozenset[DeviceAttributes] = frozenset()
     uses_bb_protocol: bool = False
+    bb_control_layout: BBControlLayout = BBControlLayout.LEGACY_37
     has_bb_fresh_air: bool = False
     has_bb_wired_follow_me: bool = False
     # COLMO-class micro-climate air records (purify/humidify shared blower).
@@ -257,6 +416,7 @@ class ACModelCapabilities:
     supports_air_records: bool = False
     has_bb_airflow: bool = False
     has_standard_bb_fresh_air: bool = False
+    has_bb_ptc_single_control: bool = False
 
 
 # These confirmed model/SN8 identifiers use the dedicated 0x41/0x61
@@ -346,8 +506,10 @@ AC_MODEL_CAPABILITIES = {
             },
         ),
         uses_bb_protocol=True,
+        bb_control_layout=BBControlLayout.AC_23096633_V1,
         has_bb_fresh_air=True,
         has_bb_wired_follow_me=True,
+        has_bb_ptc_single_control=True,
     ),
     # COLMO air conditioner (see supports_air_records). Add further verified
     # model/subtype rows here to extend air-record support.
@@ -725,12 +887,28 @@ class MideaACDevice(MideaDevice):
         )
         if self._model_capabilities.has_bb_wired_follow_me:
             self._attributes[DeviceAttributes.follow_me] = None
-        self._pending_wired_follow_me: tuple[bool, float] | None = None
-        self._pending_bb_airflow: dict[DeviceAttributes, tuple[bool, int, float]] = {}
-        self._pending_standard_fresh_air: tuple[bool, int, float] | None = None
-        self._standard_fresh_air_state_known = False
-        self._bb_airflow_writer: StreamWriter | None = None
+        self._bb_wired_follow_me: _BBPendingTracker[str, bool] = _BBPendingTracker(
+            allow_offline=True,
+        )
+        self._bb_airflow_pending: _BBPendingTracker[
+            DeviceAttributes,
+            tuple[bool, int],
+        ] = _BBPendingTracker()
+        self._bb_standard_fresh_air: _BBPendingTracker[str, tuple[bool, int]] = (
+            _BBPendingTracker(allow_offline=True)
+        )
         self._bb_airflow_raw_angles: dict[DeviceAttributes, int] = {}
+        self._bb_fresh_air_pending: _BBPendingTracker[bool, tuple[bool, int]] = (
+            _BBPendingTracker()
+        )
+        self._bb_aux_heating_pending: _BBPendingTracker[str, bool] = _BBPendingTracker()
+        self._writerless_bb_local = threading.local()
+        self._bb_field_history: dict[
+            DeviceAttributes,
+            list[tuple[Any, float, int]],
+        ] = {}
+        self._bb_unconfirmed_baseline: dict[DeviceAttributes, Any] = {}
+        self._bb_field_seq = 0
         self._fresh_air_version: DeviceAttributes | None = None
         self._pending_self_clean: tuple[bool, float] | None = None
         self._pending_mode_state: dict[DeviceAttributes, tuple[bool | int, float]] = {}
@@ -1103,11 +1281,19 @@ class MideaACDevice(MideaDevice):
         return super()._is_query_response_valid(cast("MessageRequest", cmd))
 
     def _should_defer_query(self, cmd: object) -> bool:
-        """Retry B5 capability probes instead of blacklisting them."""
-        return isinstance(cmd, CapabilitiesQuery)
+        """Retry B5 probes and required BB X11 status instead of blacklisting."""
+        return isinstance(cmd, CapabilitiesQuery) or (
+            (
+                self._model_capabilities.has_bb_fresh_air
+                or self._model_capabilities.has_standard_bb_fresh_air
+            )
+            and isinstance(cmd, SubProtocolQuery11)
+        )
 
     def _defer_query(self, cmd: object) -> None:
-        """Schedule a timed-out B5 capability probe for a later refresh."""
+        """Schedule a timed-out B5 probe; keep recurring BB X11 eligible."""
+        if isinstance(cmd, SubProtocolQuery11):
+            return
         retry_at = time.monotonic() + CAPABILITY_QUERY_RETRY_INTERVAL
         if isinstance(cmd, CapabilitiesAdditionalQuery):
             self._capability_addition_query_retry_at = retry_at
@@ -1147,6 +1333,139 @@ class MideaACDevice(MideaDevice):
             )
         return queries
 
+    @property
+    def _allows_cloud_pending(self) -> bool:
+        """Whether writerless pending tracking applies (cloud-only or fallback)."""
+        return self._cloud_only or self._cloud_send_factory is not None
+
+    @property
+    def _uses_bb_state_preservation(self) -> bool:
+        """Whether this model participates in shared BB full-state preservation."""
+        caps = self._model_capabilities
+        return (
+            caps.has_bb_wired_follow_me
+            or caps.has_bb_airflow
+            or caps.has_standard_bb_fresh_air
+            or caps.has_bb_fresh_air
+            or caps.has_bb_ptc_single_control
+        )
+
+    def _reset_bb_pending_state(self) -> None:
+        """Clear all writer-scoped BB pending intent and readiness flags."""
+        self._bb_wired_follow_me.reset()
+        self._bb_airflow_pending.reset()
+        self._bb_standard_fresh_air.reset()
+        self._bb_fresh_air_pending.reset()
+        self._bb_aux_heating_pending.reset()
+
+    def _is_valid_appliance_reply(self, decrypted: bytes) -> bool:
+        """Reject structurally truncated BB frames across transports."""
+        if len(decrypted) <= MessageResponse.HEADER_LENGTH:
+            return True
+        if decrypted[MessageResponse.HEADER_LENGTH] != ListTypes.BB:
+            return True
+        body = decrypted[MessageResponse.HEADER_LENGTH : -1]
+        if (
+            len(decrypted) <= MessageResponse.HEADER_LENGTH + 1
+            or len(body) < BB_MIN_BODY_LENGTH
+            or (decrypted[0] == MIDEA_FRAME_START and len(decrypted) < decrypted[1] + 1)
+            or (body[1] > 0 and len(body) < body[1])
+        ):
+            _LOGGER.debug(
+                "[%s] Ignoring truncated BB message (%d bytes): %s",
+                self.device_id,
+                len(body),
+                decrypted.hex(),
+            )
+            return False
+        return True
+
+    def _publish_or_defer_bb_update(
+        self,
+        updates: dict[str, Any],
+        context: str,
+        pending: list[tuple[dict[str, Any], str]],
+        *,
+        in_send_lock: bool,
+    ) -> None:
+        """Queue updates while holding the send lock; otherwise emit directly."""
+        if not updates:
+            return
+        if in_send_lock:
+            pending.append((updates, context))
+        else:
+            self._safe_update_all(updates, context=context)
+
+    def _safe_update_all(self, updates: dict[str, Any], *, context: str) -> None:
+        """Publish updates per subscriber without aborting cleanup or others."""
+        _LOGGER.debug("[%s] Status update: %s", self.device_id, updates)
+        for update in list(self._updates):
+            try:
+                update(updates)
+            except Exception:
+                _LOGGER.exception(
+                    "[%s] Failed to publish %s",
+                    self.device_id,
+                    context,
+                )
+
+    def _process_and_publish_message(
+        self,
+        msg: bytes,
+        *,
+        expected_generation: int | None = None,
+    ) -> bool:
+        """Decode BB status while re-validating cloud generation under lock."""
+        if (
+            not self._uses_bb_state_preservation
+            or getattr(self.process_message, "__func__", None)
+            is not MideaACDevice.process_message
+        ):
+            return super()._process_and_publish_message(
+                msg,
+                expected_generation=expected_generation,
+            )
+        status = self.process_toshiba_message(msg)
+        if status is None:
+            with self._pending_mode_state_lock:
+                with self._stream_state_lock:
+                    if (
+                        expected_generation is not None
+                        and expected_generation != self._cloud_send_generation
+                    ):
+                        return False
+                    writer = self._writer
+                status = self._process_midea_message(msg, writer)
+        if status:
+            self.update_all(status)
+        else:
+            _LOGGER.debug("[%s] Unidentified protocol", self.device_id)
+        return True
+
+    def _reset_bb_pending_and_baseline(self) -> None:
+        """Clear BB pending trackers/history and restore unconfirmed baseline."""
+        with self._pending_mode_state_lock:
+            reset_updates: dict[str, Any] = {}
+            self._reset_bb_pending_state()
+            if self._uses_bb_state_preservation:
+                mode_restored = DeviceAttributes.mode in self._bb_unconfirmed_baseline
+                self._pending_mode_state.clear()
+                self._bb_field_history.clear()
+                for attr, baseline in self._bb_unconfirmed_baseline.items():
+                    if self._attributes[attr] != baseline:
+                        reset_updates[attr.value] = baseline
+                    self._attributes[attr] = baseline
+                self._bb_unconfirmed_baseline.clear()
+                if mode_restored:
+                    reset_updates.update(self._refresh_temperature_limits())
+                self._pending_mode_state_generation += 1
+        if reset_updates:
+            self._safe_update_all(reset_updates, context="restored BB state on reset")
+
+    def _on_lan_connected(self) -> None:
+        """Retire writerless cloud fallback state when LAN connects."""
+        self._reset_bb_pending_and_baseline()
+
     def reset_init_query(self) -> None:
         """Re-arm the B5 capability probes after a socket close.
 
@@ -1162,6 +1481,7 @@ class MideaACDevice(MideaDevice):
         self._support_capability_addition = False
         self._capability_query_retry_at = None
         self._capability_addition_query_retry_at = None
+        self._reset_bb_pending_and_baseline()
 
     def _fix_c0_temperature(self, message: MessageACResponse) -> None:
         """Correct C0 temperature encoding for verified model/subtype pairs."""
@@ -1229,9 +1549,11 @@ class MideaACDevice(MideaDevice):
         status = self.process_toshiba_message(msg)
         if status is not None:
             return status
-        if self._model_capabilities.has_bb_airflow:
+        if self._uses_bb_state_preservation:
+            with self._stream_state_lock:
+                writer = self._writer
             with self._pending_mode_state_lock:
-                return self._process_midea_message(msg)
+                return self._process_midea_message(msg, writer)
         return self._process_midea_message(msg)
 
     def process_toshiba_frame(self, frame: ToshibaFrame) -> dict[str, Any] | None:
@@ -1250,6 +1572,7 @@ class MideaACDevice(MideaDevice):
     def _process_midea_message(  # noqa: C901, PLR0915
         self,
         msg: bytes,
+        writer: "StreamWriter | None" = None,
     ) -> dict[str, Any]:
         """Midea AC device process message."""
         message = MessageACResponse(
@@ -1342,6 +1665,7 @@ class MideaACDevice(MideaDevice):
             ignore_standard_fresh_air = self._ignore_stale_standard_fresh_air(
                 bool(message.fresh_air_power),
                 int(message.fresh_air_fan_speed),
+                writer,
             )
         for attr in self._attributes:
             if hasattr(message, str(attr)):
@@ -1379,22 +1703,8 @@ class MideaACDevice(MideaDevice):
                     continue
                 value = getattr(message, str(attr))
                 with self._pending_mode_state_lock:
-                    pending = self._pending_mode_state.get(attr)
-                    if pending is not None:
-                        expected, set_at = pending
-                        if value == expected:
-                            self._pending_mode_state.pop(attr, None)
-                        elif time.monotonic() - set_at < PENDING_MODE_STATE_TIMEOUT:
-                            _LOGGER.debug(
-                                "[%s] Ignoring stale %s status %s while awaiting %s",
-                                self.device_id,
-                                attr,
-                                value,
-                                expected,
-                            )
-                            continue
-                        else:
-                            self._pending_mode_state.pop(attr, None)
+                    if not self._accept_bb_pending_value(attr, value):
+                        continue
                     if attr == DeviceAttributes.fresh_air_power:
                         has_fresh_air = True
                     # wind_lr_angle
@@ -1417,12 +1727,14 @@ class MideaACDevice(MideaDevice):
                         )
                     else:
                         self._attributes[attr] = value
-                    if attr in {DeviceAttributes.power, DeviceAttributes.mode}:
-                        self._pending_mode_state_generation += 1
                     new_status[str(attr)] = self._attributes[attr]
-        self._confirm_wired_follow_me(message)
+        self._confirm_wired_follow_me(message, writer)
         if self._model_capabilities.has_bb_airflow:
-            self._update_bb_airflow(message)
+            self._update_bb_airflow(message, writer)
+        if self._model_capabilities.has_bb_fresh_air:
+            self._confirm_bb_fresh_air(message, writer)
+        if self._model_capabilities.has_bb_ptc_single_control:
+            self._confirm_bb_aux_heating(message, writer)
         if has_fresh_air:
             if self._attributes[DeviceAttributes.fresh_air_power]:
                 for k, v in MideaACDevice._fresh_air_fan_speeds.items():
@@ -1460,8 +1772,13 @@ class MideaACDevice(MideaDevice):
                 aux_heat_mode = AUX_HEAT_MODE_AUX_HEAT
             else:
                 aux_heat_mode = AUX_HEAT_MODE_OFF
-            self._attributes[DeviceAttributes.aux_heat_mode] = aux_heat_mode
-            new_status[DeviceAttributes.aux_heat_mode.value] = aux_heat_mode
+            with self._pending_mode_state_lock:
+                if self._accept_bb_pending_value(
+                    DeviceAttributes.aux_heat_mode,
+                    aux_heat_mode,
+                ):
+                    self._attributes[DeviceAttributes.aux_heat_mode] = aux_heat_mode
+                    new_status[DeviceAttributes.aux_heat_mode.value] = aux_heat_mode
         if hasattr(message, "ieco_number"):
             self._ieco_number = message.ieco_number
         if hasattr(message, "self_clean_active"):
@@ -1539,21 +1856,35 @@ class MideaACDevice(MideaDevice):
             mode = name
         return mode
 
-    def _confirm_wired_follow_me(self, message: MessageACResponse) -> None:
+    def _confirm_wired_follow_me(
+        self,
+        message: MessageACResponse,
+        writer: "StreamWriter | None",
+    ) -> None:
         """Clear the pending write when a BB status reports the requested value."""
-        pending = self._pending_wired_follow_me
         if (
-            pending is not None
-            and message.body_type == ListTypes.BB
-            and getattr(message, "follow_me", None) is pending[0]
+            message.body_type != ListTypes.BB
+            or not self._bb_wired_follow_me.matches_writer(writer)
         ):
-            self._pending_wired_follow_me = None
+            return
+        pending = self._bb_wired_follow_me.entries.get("follow_me")
+        if pending is None:
+            return
+        if (
+            time.monotonic() >= pending[1]
+            or getattr(message, "follow_me", None) is pending[0]
+        ):
+            self._bb_wired_follow_me.pop("follow_me")
 
-    def _wired_follow_me_for_full_write(self) -> bool:
+    def _wired_follow_me_for_full_write(
+        self,
+        writer: "StreamWriter | None",
+        now: float,
+    ) -> bool:
         """Keep a recent command in full writes until status catches up."""
-        pending = self._pending_wired_follow_me
-        if pending is not None and time.monotonic() < pending[1]:
-            return pending[0]
+        pending = self._bb_wired_follow_me.get(writer, "follow_me", now)
+        if pending is not None:
+            return pending
         return bool(self._attributes[DeviceAttributes.follow_me])
 
     @property
@@ -2020,10 +2351,6 @@ class MideaACDevice(MideaDevice):
         """Midea AC device make subprotocol message set."""
         message = MessageSubProtocolSet(self._message_protocol_version)
         message.power = self._attributes[DeviceAttributes.power]
-        if self._model_capabilities.has_bb_wired_follow_me:
-            message.wired_follow_me = self._wired_follow_me_for_full_write()
-        else:
-            message.follow_me = self._attributes[DeviceAttributes.follow_me]
         message.prompt_tone = self._attributes[DeviceAttributes.prompt_tone]
         message.aux_heating = self._attributes[DeviceAttributes.aux_heating]
         message.mode = self._attributes[DeviceAttributes.mode]
@@ -2036,17 +2363,43 @@ class MideaACDevice(MideaDevice):
         message.eco_mode = self._attributes[DeviceAttributes.eco_mode]
         message.sleep_mode = self._attributes[DeviceAttributes.sleep_mode]
         message.bb_airflow = self._model_capabilities.has_bb_airflow
-        if self._model_capabilities.has_standard_bb_fresh_air:
-            fresh_air = self._standard_fresh_air_for_write(time.monotonic())
-            if fresh_air is not None:
-                power, speed = fresh_air
-                message.fresh_air_mode = (
-                    BB_STANDARD_FRESH_AIR_ON if power else BB_STANDARD_FRESH_AIR_OFF
-                )
-                message.fresh_air_fan_speed = speed
+        message.control_layout = self._model_capabilities.bb_control_layout
+        message.bb_ptc_single_control = (
+            self._model_capabilities.has_bb_ptc_single_control
+        )
+        if self._uses_bb_state_preservation:
+            with self._stream_state_lock:
+                writer = self._writer
+            with self._pending_mode_state_lock:
+                now = time.monotonic()
+                if self._model_capabilities.has_bb_wired_follow_me:
+                    message.wired_follow_me = self._wired_follow_me_for_full_write(
+                        writer,
+                        now,
+                    )
+                else:
+                    message.follow_me = self._attributes[DeviceAttributes.follow_me]
+                if self._model_capabilities.has_standard_bb_fresh_air:
+                    self._apply_standard_bb_fresh_air_for_write(message, writer, now)
+                if message.bb_fresh_air:
+                    self._apply_bb_fresh_air_for_write(message, writer, now)
+                if message.bb_ptc_single_control:
+                    message.aux_heating = self._bb_aux_heating_for_full_write(
+                        writer,
+                        now,
+                    )
+        else:
+            message.follow_me = self._attributes[DeviceAttributes.follow_me]
         message.sn8_flag = self._bb_sn8_flag
         message.timer = self._bb_timer
         self._refresh_bb_aux_flags(message)
+        message.factory_snapshot = {
+            DeviceAttributes.power.value: message.power,
+            DeviceAttributes.mode.value: message.mode,
+            DeviceAttributes.dry.value: message.dry,
+            DeviceAttributes.fan_speed.value: message.fan_speed,
+            DeviceAttributes.aux_heating.value: message.aux_heating,
+        }
         return message
 
     def _refresh_bb_aux_flags(self, message: MessageSubProtocolSet) -> None:
@@ -2056,85 +2409,134 @@ class MideaACDevice(MideaDevice):
             message.bb_aux_flags &= ~BB_WIRED_FOLLOW_ME_MASK
         message.fresh_air_remove_odor = self._bb_fresh_air_remove_odor
 
+    def _build_send(
+        self,
+        cmd: MessageRequest,
+        query: bool,
+        on_sent: Callable[[], None] | None,
+        *,
+        lan_only: bool = False,
+        reject_lan: bool = False,
+        on_cloud_error: Callable[[], None] | None = None,
+    ) -> None:
+        writerless = bool(getattr(self._writerless_bb_local, "active", False))
+        if writerless or reject_lan or on_cloud_error is not None:
+            super()._build_send(
+                cmd,
+                query,
+                on_sent,
+                lan_only=lan_only,
+                reject_lan=writerless or reject_lan,
+                on_cloud_error=on_cloud_error,
+            )
+            return
+        super()._build_send(cmd, query, on_sent, lan_only=lan_only)
+
+    @staticmethod
+    def _bb_field_is_explicit(cmd: MessageSubProtocolSet, field: str) -> bool:
+        """Return True if a setter or direct factory edit changed field."""
+        if field in cmd.explicit_fields:
+            return True
+        snapshot = cmd.factory_snapshot
+        return snapshot is not None and getattr(cmd, field) != snapshot[field]
+
+    @staticmethod
+    def _bb_aux_heating_is_explicit(cmd: MessageSubProtocolSet) -> bool:
+        """Return True if aux_heating was explicitly requested or edited."""
+        return cmd.aux_heating_explicit or MideaACDevice._bb_field_is_explicit(
+            cmd,
+            DeviceAttributes.aux_heating.value,
+        )
+
     def build_send(
         self,
         cmd: MessageRequest,
         query: bool = False,
         on_sent: Callable[[], None] | None = None,
     ) -> None:
-        """Merge pending BB state immediately before serializing a full write."""
-        if (
-            isinstance(cmd, MessageSubProtocolSet)
-            and self._model_capabilities.has_standard_bb_fresh_air
-        ):
-            self._send_standard_bb_fresh_air(cmd, query, on_sent)
-            return
-        if not isinstance(cmd, MessageSubProtocolSet) or not cmd.bb_airflow:
+        """Merge pending BB state and publish sent intent on the stream loop."""
+        is_bb_full_state = isinstance(cmd, MessageSubProtocolSet) and (
+            cmd.bb_airflow
+            or cmd.bb_fresh_air
+            or cmd.bb_ptc_single_control
+            or self._model_capabilities.has_bb_wired_follow_me
+            or self._model_capabilities.has_standard_bb_fresh_air
+        )
+        is_bb_single = isinstance(
+            cmd,
+            SubProtocolWiredFollowMeSet
+            | SubProtocolFreshAirSet
+            | SubProtocolAuxHeatingSet,
+        )
+        if not is_bb_full_state and not is_bb_single:
             super().build_send(cmd, query, on_sent)
             return
 
+        bb_cmd = copy.copy(
+            cast(
+                "MessageSubProtocolSet | SubProtocolWiredFollowMeSet"
+                " | SubProtocolFreshAirSet | SubProtocolAuxHeatingSet",
+                cmd,
+            ),
+        )
+        if isinstance(bb_cmd, MessageSubProtocolSet):
+            bb_cmd.explicit_fields = set(bb_cmd.explicit_fields)
+            if bb_cmd.factory_snapshot is not None:
+                bb_cmd.factory_snapshot = dict(bb_cmd.factory_snapshot)
         with self._stream_state_lock:
             writer = self._writer
             loop = self._stream_loop
         if writer is not None and loop is not None and _running_loop() is not loop:
+            if (
+                isinstance(bb_cmd, MessageSubProtocolSet)
+                and self._model_capabilities.has_standard_bb_fresh_air
+                and not bb_cmd.standard_fresh_air_control
+            ):
+                with self._pending_mode_state_lock:
+                    if (
+                        self._standard_fresh_air_for_write(writer, time.monotonic())
+                        is None
+                    ):
+                        raise _BBStateNotReadyError(
+                            "Fresh-air state is unknown; wait for the initial X11 "
+                            "status",
+                        )
             loop.call_soon_threadsafe(
-                self._send_scheduled_bb_airflow,
+                self._send_scheduled_bb_state,
                 writer,
-                cmd,
+                bb_cmd,
                 query,
                 on_sent,
             )
             return
-        self._send_bb_airflow(writer, cmd, query, on_sent)
+        self._send_bb_command(writer, bb_cmd, query, on_sent)
 
-    def _send_standard_bb_fresh_air(
+    def _apply_standard_bb_fresh_air_for_write(
         self,
         cmd: MessageSubProtocolSet,
-        query: bool,
-        on_sent: Callable[[], None] | None,
-    ) -> None:
-        """Preserve confirmed or pending fresh-air state in every full BB write."""
-        with self._pending_mode_state_lock:
-            requested = cmd.standard_fresh_air_control
-            fresh_air = (
-                (
-                    cmd.fresh_air_mode > BB_STANDARD_FRESH_AIR_OFF,
-                    cmd.fresh_air_fan_speed,
-                )
-                if requested
-                else self._standard_fresh_air_for_write(time.monotonic())
-            )
-            if fresh_air is None:
-                raise MideaLanError(
-                    "Fresh-air state is unknown; wait for the initial X11 status",
-                )
+        writer: "StreamWriter | None",
+        now: float,
+    ) -> tuple[bool, int] | None:
+        """Populate bytes 15-16 when confirmed or pending; return None if unknown."""
+        fresh_air = self._standard_fresh_air_for_write(writer, now)
+        if fresh_air is not None:
             power, speed = fresh_air
             cmd.fresh_air_mode = (
                 BB_STANDARD_FRESH_AIR_ON if power else BB_STANDARD_FRESH_AIR_OFF
             )
             cmd.fresh_air_fan_speed = speed
-
-            def confirm_write() -> None:
-                with self._pending_mode_state_lock:
-                    self._pending_standard_fresh_air = (
-                        power,
-                        speed,
-                        time.monotonic() + BB_STANDARD_FRESH_AIR_WRITE_GRACE_PERIOD,
-                    )
-                if on_sent is not None:
-                    on_sent()
-
-            super().build_send(cmd, query, confirm_write if requested else on_sent)
+        return fresh_air
 
     def _standard_fresh_air_for_write(
         self,
+        writer: "StreamWriter | None",
         now: float,
     ) -> tuple[bool, int] | None:
         """Return pending intent, confirmed state, or None while state is unknown."""
-        pending = self._pending_standard_fresh_air
-        if pending is not None and now < pending[2]:
-            return pending[0], pending[1]
-        if not self._standard_fresh_air_state_known:
+        pending = self._bb_standard_fresh_air.get(writer, "fresh_air", now)
+        if pending is not None:
+            return pending
+        if not self._bb_standard_fresh_air.is_known(writer):
             return None
         return (
             bool(self._attributes[DeviceAttributes.fresh_air_power]),
@@ -2154,124 +2556,1056 @@ class MideaACDevice(MideaDevice):
         self,
         power: bool,
         speed: int,
+        writer: "StreamWriter | None",
     ) -> bool:
         """Ignore an old report while a successfully sent intent is pending."""
-        with self._pending_mode_state_lock:
-            self._standard_fresh_air_state_known = True
-            pending = self._pending_standard_fresh_air
-            if pending is None:
-                return False
-            expected_power, expected_speed, deadline = pending
-            if (power, speed) == (expected_power, expected_speed) or (
-                time.monotonic() >= deadline
-            ):
-                self._pending_standard_fresh_air = None
-                return False
-            return True
+        if self._bb_standard_fresh_air.writer is not writer:
+            self._bb_standard_fresh_air.mark_known(writer)
+            return False
+        pending = self._bb_standard_fresh_air.entries.get("fresh_air")
+        if pending is None:
+            self._bb_standard_fresh_air.mark_known(writer)
+            return False
+        (expected_power, expected_speed), deadline, _ = pending
+        if (power, speed) == (expected_power, expected_speed) or (
+            time.monotonic() >= deadline
+        ):
+            self._bb_standard_fresh_air.pop("fresh_air")
+            self._bb_standard_fresh_air.mark_known(writer)
+            return False
+        return True
 
-    def _send_scheduled_bb_airflow(
+    def _send_scheduled_bb_state(
         self,
         writer: "StreamWriter",
-        cmd: MessageSubProtocolSet,
+        cmd: (
+            MessageSubProtocolSet
+            | SubProtocolWiredFollowMeSet
+            | SubProtocolFreshAirSet
+            | SubProtocolAuxHeatingSet
+        ),
         query: bool,
         on_sent: Callable[[], None] | None,
     ) -> None:
         """Handle deferred LAN write failures on the device's stream loop."""
         try:
-            self._send_bb_airflow(writer, cmd, query, on_sent)
+            self._send_bb_command(writer, cmd, query, on_sent, scheduled=True)
+        except _BBStateNotReadyError:
+            _LOGGER.debug(
+                "[%s] Scheduled BB write skipped because state is incomplete; "
+                "queuing status refresh",
+                self.device_id,
+            )
+            self.queue_refresh()
         except (MideaLanError, OSError, RuntimeError, ValueError):
             _LOGGER.debug(
-                "[%s] Scheduled BB airflow send failed",
+                "[%s] Scheduled BB state send failed",
                 self.device_id,
                 exc_info=True,
             )
             self.close_socket()
 
-    def _send_bb_airflow(
+    def _send_bb_command(
+        self,
+        writer: "StreamWriter | None",
+        cmd: (
+            MessageSubProtocolSet
+            | SubProtocolWiredFollowMeSet
+            | SubProtocolFreshAirSet
+            | SubProtocolAuxHeatingSet
+        ),
+        query: bool,
+        on_sent: Callable[[], None] | None,
+        *,
+        scheduled: bool = False,
+    ) -> None:
+        if isinstance(cmd, MessageSubProtocolSet):
+            self._send_bb_state(writer, cmd, query, on_sent, scheduled=scheduled)
+        else:
+            self._send_bb_single_control(
+                writer,
+                cmd,
+                query,
+                on_sent,
+                scheduled=scheduled,
+            )
+
+    def _dispatch_bb_command(
+        self,
+        writer: "StreamWriter | None",
+        cmd: MessageRequest,
+        query: bool,
+        confirm_write: Callable[[], None],
+        on_sent: Callable[[], None] | None,
+        *,
+        on_cloud_error: Callable[[], None],
+        mark_sent: Callable[[], None] | None = None,
+    ) -> None:
+        """Send via LAN or cloud-only mode, running confirm_write on success."""
+        if writer is None:
+            is_cloud_dispatch = self._cloud_only or (
+                self._cloud_send_factory is not None and _running_loop() is not None
+            )
+            if not is_cloud_dispatch:
+                prev_writerless = getattr(self._writerless_bb_local, "active", False)
+                self._writerless_bb_local.active = True
+                try:
+                    super().build_send(
+                        cmd,
+                        query,
+                        mark_sent if on_sent is not None or mark_sent else None,
+                    )
+                finally:
+                    self._writerless_bb_local.active = prev_writerless
+                return
+            # Commit before scheduling so eager_task_factory failures roll back
+            # cleanly instead of running before confirm_write().
+            confirm_write()
+            try:
+                self._build_send(
+                    cmd,
+                    query,
+                    None,
+                    reject_lan=True,
+                    on_cloud_error=on_cloud_error,
+                )
+            except BaseException:
+                on_cloud_error()
+                raise
+            return
+        self._build_send(cmd, query, confirm_write, lan_only=True)
+
+    def _supersede_pending_bb_aux(
+        self,
+        enabled: bool,
+        now: float,
+        committed_fields: list[tuple[DeviceAttributes, int]],
+        superseded_updates: dict[str, Any],
+    ) -> None:
+        """Supersede tracked aux_heating/aux_heat_mode on a C0/02 PTC write."""
+        if not (
+            DeviceAttributes.aux_heating in self._pending_mode_state
+            or DeviceAttributes.aux_heat_mode in self._pending_mode_state
+            or DeviceAttributes.aux_heating in self._bb_field_history
+            or DeviceAttributes.aux_heat_mode in self._bb_field_history
+        ):
+            return
+        aux_mode = AUX_HEAT_MODE_AUX_HEAT if enabled else AUX_HEAT_MODE_OFF
+        for attr, new_val in (
+            (DeviceAttributes.aux_heating, enabled),
+            (DeviceAttributes.aux_heat_mode, aux_mode),
+        ):
+            if self._attributes[attr] != new_val:
+                superseded_updates[attr.value] = new_val
+            committed_fields.append((attr, self._record_bb_field(attr, new_val, now)))
+        self._pending_mode_state_generation += 1
+
+    def _resolve_bb_fresh_air_inherited_speed(
+        self,
+        send_cmd: SubProtocolFreshAirSet,
+        writer: "StreamWriter | None",
+    ) -> None:
+        """Resolve inherited speed for a BB fresh-air single-control write."""
+        _, power_attr, speed_attr = BB_FRESH_AIR_AXES[int(send_cmd.exhaust)]
+        _, effective_speed = self._bb_fresh_air_effective_state(
+            send_cmd.exhaust,
+            power_attr,
+            speed_attr,
+            writer,
+            time.monotonic(),
+        )
+        default_speed = (
+            BB_FRESH_AIR_EXHAUST_DEFAULT_SPEED
+            if send_cmd.exhaust
+            else BB_FRESH_AIR_DEFAULT_SPEED
+        )
+        send_cmd.speed = max(1, min(effective_speed or default_speed, 100))
+
+    def _rollback_bb_single_control_tracker(
+        self,
+        send_cmd: (
+            SubProtocolWiredFollowMeSet
+            | SubProtocolFreshAirSet
+            | SubProtocolAuxHeatingSet
+        ),
+        committed_seq: int | None,
+    ) -> None:
+        """Roll back the writer-scoped tracker entry for a single control."""
+        if isinstance(send_cmd, SubProtocolWiredFollowMeSet):
+            self._bb_wired_follow_me.rollback_seq("follow_me", committed_seq)
+        elif isinstance(send_cmd, SubProtocolFreshAirSet):
+            self._bb_fresh_air_pending.rollback_seq(send_cmd.exhaust, committed_seq)
+        else:
+            self._bb_aux_heating_pending.rollback_seq("ptc", committed_seq)
+
+    def _send_bb_single_control(
+        self,
+        writer: "StreamWriter | None",
+        cmd: (
+            SubProtocolWiredFollowMeSet
+            | SubProtocolFreshAirSet
+            | SubProtocolAuxHeatingSet
+        ),
+        query: bool,
+        on_sent: Callable[[], None] | None,
+        *,
+        scheduled: bool = False,
+    ) -> None:
+        sent = False
+        cloud_failed = False
+        in_send_lock = False
+        pending_updates: list[tuple[dict[str, Any], str]] = []
+        send_cmd = copy.copy(cmd)
+        try:
+            with self._pending_mode_state_lock:
+                in_send_lock = True
+                if self._writer is not writer:
+                    if scheduled:
+                        return
+                    raise SocketException("Connection changed during BB send")
+                committed_seq: int | None = None
+                committed_fields: list[tuple[DeviceAttributes, int]] = []
+                superseded_updates: dict[str, Any] = {}
+
+                def confirm_write() -> None:
+                    nonlocal sent, committed_seq
+                    # Publish only after the write succeeds, before callbacks.
+                    now = time.monotonic()
+                    if isinstance(send_cmd, SubProtocolWiredFollowMeSet):
+                        committed_seq = self._bb_wired_follow_me.record(
+                            writer,
+                            "follow_me",
+                            send_cmd.enabled,
+                            WIRED_FOLLOW_ME_WRITE_GRACE_PERIOD,
+                            now,
+                        )
+                    elif isinstance(send_cmd, SubProtocolFreshAirSet):
+                        committed_seq = self._record_pending_bb_fresh_air(
+                            send_cmd,
+                            writer,
+                            now,
+                        )
+                    else:
+                        committed_seq = self._bb_aux_heating_pending.record(
+                            writer,
+                            "ptc",
+                            send_cmd.enabled,
+                            BB_AUX_HEATING_WRITE_GRACE_PERIOD,
+                            now,
+                        )
+                        self._supersede_pending_bb_aux(
+                            send_cmd.enabled,
+                            now,
+                            committed_fields,
+                            superseded_updates,
+                        )
+                        if superseded_updates:
+                            pending_updates.append(
+                                (dict(superseded_updates), "superseded BB PTC state"),
+                            )
+                            superseded_updates.clear()
+                    sent = True
+
+                def rollback_cloud() -> None:
+                    nonlocal cloud_failed
+                    reverted_updates: dict[str, Any] = {}
+                    with self._pending_mode_state_lock:
+                        cloud_failed = True
+                        superseded_updates.clear()
+                        if in_send_lock:
+                            pending_updates.clear()
+                        for attr, seq in committed_fields:
+                            before = self._attributes[attr]
+                            self._rollback_bb_field(attr, seq)
+                            after = self._attributes[attr]
+                            if after != before:
+                                reverted_updates[attr.value] = after
+                        self._rollback_bb_single_control_tracker(
+                            send_cmd,
+                            committed_seq,
+                        )
+                    self._publish_or_defer_bb_update(
+                        reverted_updates,
+                        "reverted BB single-control state on cloud rollback",
+                        pending_updates,
+                        in_send_lock=in_send_lock,
+                    )
+
+                def mark_sent() -> None:
+                    nonlocal sent
+                    sent = True
+
+                def confirm_follow_me_offline() -> None:
+                    nonlocal sent
+                    with self._pending_mode_state_lock:
+                        self._bb_wired_follow_me.record(
+                            writer,
+                            "follow_me",
+                            cast("SubProtocolWiredFollowMeSet", send_cmd).enabled,
+                            WIRED_FOLLOW_ME_WRITE_GRACE_PERIOD,
+                            time.monotonic(),
+                        )
+                    sent = True
+
+                if (
+                    (writer is not None or self._allows_cloud_pending)
+                    and isinstance(send_cmd, SubProtocolFreshAirSet)
+                    and send_cmd.inherit_speed
+                ):
+                    self._resolve_bb_fresh_air_inherited_speed(send_cmd, writer)
+
+                offline_cb = (
+                    confirm_follow_me_offline
+                    if isinstance(send_cmd, SubProtocolWiredFollowMeSet)
+                    else (mark_sent if on_sent is not None else None)
+                )
+                self._dispatch_bb_command(
+                    writer,
+                    send_cmd,
+                    query,
+                    confirm_write,
+                    on_sent,
+                    on_cloud_error=rollback_cloud,
+                    mark_sent=offline_cb,
+                )
+        finally:
+            in_send_lock = False
+            for updates, context in pending_updates:
+                self._safe_update_all(updates, context=context)
+        if sent and not cloud_failed and on_sent is not None:
+            try:
+                on_sent()
+            except Exception:
+                _LOGGER.exception(
+                    "[%s] Failed to run post-send BB single-control callback",
+                    self.device_id,
+                )
+
+    def _apply_bb_airflow_for_write(
+        self,
+        cmd: MessageSubProtocolSet,
+        writer: "StreamWriter | None",
+        now: float,
+    ) -> dict[DeviceAttributes, tuple[bool, int]]:
+        """Merge pending airflow state into cmd and return explicitly changed axes."""
+        airflow_updates: dict[DeviceAttributes, tuple[bool, int]] = {}
+        airflow_active = self._bb_airflow_pending.active_entries(
+            writer,
+            allow_offline=self._allows_cloud_pending,
+        )
+        for swing_attr, angle_attr in BB_AIRFLOW_AXES:
+            swing, angle = self._bb_airflow_for_write(
+                swing_attr,
+                angle_attr,
+                airflow_active.get(swing_attr),
+                now,
+            )
+            requested_swing = getattr(cmd, swing_attr)
+            requested_angle = getattr(cmd, angle_attr)
+            if requested_swing is not None or requested_angle is not None:
+                # A fixed-direction request implicitly stops that axis.
+                swing = bool(requested_swing)
+                if requested_angle is not None:
+                    angle = requested_angle
+                angle = 0 if swing else angle
+                airflow_updates[swing_attr] = (swing, angle)
+            setattr(cmd, swing_attr, swing)
+            setattr(cmd, angle_attr, angle)
+        return airflow_updates
+
+    def _resolve_bb_standard_fresh_air(
+        self,
+        cmd: MessageSubProtocolSet,
+        writer: "StreamWriter | None",
+        now: float,
+    ) -> tuple[bool, tuple[bool, int] | None]:
+        """Populate cmd's standard fresh-air pair or raise _BBStateNotReadyError."""
+        if not self._model_capabilities.has_standard_bb_fresh_air:
+            return False, None
+        standard_requested = cmd.standard_fresh_air_control
+        if standard_requested:
+            power = cmd.fresh_air_mode > BB_STANDARD_FRESH_AIR_OFF
+            speed = cmd.fresh_air_fan_speed
+            if cmd.standard_fresh_air_inherit_speed:
+                effective = self._standard_fresh_air_for_write(writer, now)
+                if effective is not None:
+                    speed = effective[1]
+            standard_fresh_air: tuple[bool, int] | None = (power, speed)
+        else:
+            standard_fresh_air = self._standard_fresh_air_for_write(writer, now)
+        if standard_fresh_air is None:
+            raise _BBStateNotReadyError(
+                "Fresh-air state is unknown; wait for the initial X11 status",
+            )
+        power, speed = standard_fresh_air
+        cmd.fresh_air_mode = (
+            BB_STANDARD_FRESH_AIR_ON if power else BB_STANDARD_FRESH_AIR_OFF
+        )
+        cmd.fresh_air_fan_speed = speed
+        return standard_requested, standard_fresh_air
+
+    def _send_bb_state(  # noqa: C901
         self,
         writer: "StreamWriter | None",
         cmd: MessageSubProtocolSet,
         query: bool,
         on_sent: Callable[[], None] | None,
+        *,
+        scheduled: bool = False,
     ) -> None:
-        with self._pending_mode_state_lock:
-            if self._writer is not writer:
-                return
-            # X11/X20 may have updated bytes 4 and 36 while this write was queued.
-            self._refresh_bb_aux_flags(cmd)
-            now = time.monotonic()
-            pending = (
-                self._pending_bb_airflow.copy()
-                if writer is not None and self._bb_airflow_writer is writer
-                else {}
-            )
-            for swing_attr, angle_attr in BB_AIRFLOW_AXES:
-                swing, angle = self._bb_airflow_for_write(
-                    swing_attr,
-                    angle_attr,
-                    pending.get(swing_attr),
-                    now,
-                )
-                requested_swing = getattr(cmd, swing_attr)
-                requested_angle = getattr(cmd, angle_attr)
-                if requested_swing is not None or requested_angle is not None:
-                    # A fixed-direction request implicitly stops that axis.
-                    swing = bool(requested_swing)
-                    if requested_angle is not None:
-                        angle = requested_angle
-                    angle = 0 if swing else angle
-                    pending[swing_attr] = (
-                        swing,
-                        angle,
-                        now + BB_AIRFLOW_WRITE_GRACE_PERIOD,
+        need_refresh = False
+        sent = False
+        cloud_failed = False
+        in_send_lock = False
+        pending_updates: list[tuple[dict[str, Any], str]] = []
+        send_cmd = copy.copy(cmd)
+        send_cmd.explicit_fields = set(cmd.explicit_fields)
+        try:
+            with self._pending_mode_state_lock:
+                in_send_lock = True
+                if self._writer is not writer:
+                    if scheduled:
+                        return
+                    raise SocketException("Connection changed during BB send")
+                # X11/X20 may have updated bytes 4 and 36 while this write was queued.
+                self._refresh_bb_aux_flags(send_cmd)
+                now = time.monotonic()
+                if self._model_capabilities.has_bb_wired_follow_me:
+                    send_cmd.wired_follow_me = self._wired_follow_me_for_full_write(
+                        writer,
+                        now,
                     )
-                setattr(cmd, swing_attr, swing)
-                setattr(cmd, angle_attr, angle)
-            if writer is None:
-                super().build_send(cmd, query, on_sent)
-                return
+                airflow_updates = (
+                    self._apply_bb_airflow_for_write(send_cmd, writer, now)
+                    if send_cmd.bb_airflow
+                    else {}
+                )
+                standard_requested, standard_fresh_air = (
+                    self._resolve_bb_standard_fresh_air(send_cmd, writer, now)
+                )
+                if send_cmd.bb_fresh_air and not self._apply_bb_fresh_air_for_write(
+                    send_cmd,
+                    writer,
+                    now,
+                ):
+                    _LOGGER.debug(
+                        "[%s] BB fresh-air state incomplete on current connection; "
+                        "skipping full-state write and queuing status refresh",
+                        self.device_id,
+                    )
+                    # Do not fall back to the 37-byte 0x20 frame, which clears
+                    # fresh-air state on 23096633 hardware.
+                    need_refresh = True
+                else:
+                    explicit_snapshot = {
+                        field: self._bb_field_is_explicit(send_cmd, field)
+                        for field in (
+                            DeviceAttributes.power.value,
+                            DeviceAttributes.mode.value,
+                            DeviceAttributes.dry.value,
+                            DeviceAttributes.fan_speed.value,
+                        )
+                    }
+                    explicit_snapshot[DeviceAttributes.aux_heating.value] = (
+                        self._bb_aux_heating_is_explicit(send_cmd)
+                    )
+                    effective_mode = int(
+                        self._bb_effective_attr(DeviceAttributes.mode, now),
+                    )
+                    self._apply_bb_pending_mode_state(send_cmd, explicit_snapshot, now)
+                    if (
+                        send_cmd.auto_fan_if_leaving_dry
+                        and not explicit_snapshot[DeviceAttributes.fan_speed.value]
+                        and send_cmd.mode != DRY_MODE
+                        and effective_mode == DRY_MODE
+                    ):
+                        send_cmd.fan_speed = 102
+                        explicit_snapshot[DeviceAttributes.fan_speed.value] = True
+                    if (
+                        send_cmd.bb_ptc_single_control
+                        and not explicit_snapshot[DeviceAttributes.aux_heating.value]
+                    ):
+                        send_cmd.aux_heating = self._bb_aux_heating_for_full_write(
+                            writer,
+                            now,
+                        )
+                    committed_fields: list[tuple[DeviceAttributes, int]] = []
+                    committed_airflow_seqs: dict[DeviceAttributes, int] = {}
+                    committed_std_seq: int | None = None
+                    committed_aux_seq: int | None = None
 
-            def confirm_write() -> None:
-                # Publish before a callback can issue another full-state write.
-                self._bb_airflow_writer = writer
-                self._pending_bb_airflow = pending
-                if on_sent is not None:
-                    on_sent()
+                    def confirm_write() -> None:
+                        nonlocal sent, committed_std_seq, committed_aux_seq
+                        confirm_now = time.monotonic()
+                        # Publish before a callback can issue another full write.
+                        if send_cmd.bb_airflow:
+                            for axis, value in airflow_updates.items():
+                                committed_airflow_seqs[axis] = (
+                                    self._bb_airflow_pending.record(
+                                        writer,
+                                        axis,
+                                        value,
+                                        BB_AIRFLOW_WRITE_GRACE_PERIOD,
+                                        confirm_now,
+                                    )
+                                )
+                        if standard_requested and standard_fresh_air is not None:
+                            committed_std_seq = self._bb_standard_fresh_air.record(
+                                writer,
+                                "fresh_air",
+                                standard_fresh_air,
+                                BB_STANDARD_FRESH_AIR_WRITE_GRACE_PERIOD,
+                                confirm_now,
+                            )
+                        fields, limits = self._commit_bb_mode_state(
+                            send_cmd,
+                            explicit_snapshot,
+                            confirm_now,
+                        )
+                        committed_fields.extend(fields)
+                        if limits:
+                            pending_updates.append(
+                                (dict(limits), "BB temperature limits"),
+                            )
+                        if send_cmd.aux_heat_sync_updates:
+                            pending_updates.append(
+                                (
+                                    dict(send_cmd.aux_heat_sync_updates),
+                                    "deferred BB aux-heat state",
+                                ),
+                            )
+                            send_cmd.aux_heat_sync_updates.clear()
+                        if (
+                            send_cmd.bb_ptc_single_control
+                            and explicit_snapshot[DeviceAttributes.aux_heating.value]
+                        ):
+                            committed_aux_seq = self._bb_aux_heating_pending.record(
+                                writer,
+                                "ptc",
+                                send_cmd.aux_heating,
+                                BB_AUX_HEATING_WRITE_GRACE_PERIOD,
+                                confirm_now,
+                            )
+                        sent = True
 
-            self._build_send(cmd, query, confirm_write, lan_only=True)
+                    def rollback_cloud() -> None:
+                        nonlocal cloud_failed
+                        reverted_updates: dict[str, Any] = {}
+                        with self._pending_mode_state_lock:
+                            cloud_failed = True
+                            if in_send_lock:
+                                pending_updates.clear()
+                            if send_cmd.aux_heat_sync_updates is not None:
+                                send_cmd.aux_heat_sync_updates.clear()
+                            for attr, seq in committed_fields:
+                                before = self._attributes[attr]
+                                self._rollback_bb_field(attr, seq)
+                                after = self._attributes[attr]
+                                if after != before:
+                                    reverted_updates[attr.value] = after
+                            if DeviceAttributes.mode.value in reverted_updates:
+                                reverted_updates.update(
+                                    self._refresh_temperature_limits(),
+                                )
+                            for axis, seq in committed_airflow_seqs.items():
+                                self._bb_airflow_pending.rollback_seq(axis, seq)
+                            self._bb_standard_fresh_air.rollback_seq(
+                                "fresh_air",
+                                committed_std_seq,
+                            )
+                            self._bb_aux_heating_pending.rollback_seq(
+                                "ptc",
+                                committed_aux_seq,
+                            )
+                        self._publish_or_defer_bb_update(
+                            reverted_updates,
+                            "reverted BB state on cloud rollback",
+                            pending_updates,
+                            in_send_lock=in_send_lock,
+                        )
+
+                    def mark_sent() -> None:
+                        nonlocal sent
+                        sent = True
+
+                    def confirm_standard_offline() -> None:
+                        nonlocal sent
+                        with self._pending_mode_state_lock:
+                            self._bb_standard_fresh_air.record(
+                                writer,
+                                "fresh_air",
+                                cast("tuple[bool, int]", standard_fresh_air),
+                                BB_STANDARD_FRESH_AIR_WRITE_GRACE_PERIOD,
+                                time.monotonic(),
+                            )
+                        sent = True
+
+                    offline_cb = (
+                        confirm_standard_offline
+                        if standard_requested
+                        else (mark_sent if on_sent is not None else None)
+                    )
+                    self._dispatch_bb_command(
+                        writer,
+                        send_cmd,
+                        query,
+                        confirm_write,
+                        on_sent,
+                        on_cloud_error=rollback_cloud,
+                        mark_sent=offline_cb,
+                    )
+        finally:
+            in_send_lock = False
+            for updates, context in pending_updates:
+                self._safe_update_all(updates, context=context)
+        if sent and not cloud_failed and on_sent is not None:
+            try:
+                on_sent()
+            except Exception:
+                _LOGGER.exception(
+                    "[%s] Failed to run post-send BB callback",
+                    self.device_id,
+                )
+        if need_refresh:
+            self.queue_refresh()
+
+    def _bb_effective_attr(self, attr: DeviceAttributes, now: float) -> bool | int:
+        """Return unexpired pending value for attr or its confirmed cache."""
+        pending = self._pending_mode_state.get(attr)
+        if pending is not None and now - pending[1] < PENDING_MODE_STATE_TIMEOUT:
+            return pending[0]
+        return cast("bool | int", self._attributes[attr])
+
+    def _record_bb_field(
+        self,
+        attr: DeviceAttributes,
+        value: bool | float | str | None,
+        now: float,
+    ) -> int:
+        """Commit one BB field into attributes, pending state, and history."""
+        self._bb_unconfirmed_baseline.setdefault(attr, self._attributes[attr])
+        self._bb_field_seq += 1
+        seq = self._bb_field_seq
+        self._bb_field_history.setdefault(attr, []).append((value, now, seq))
+        self._attributes[attr] = value
+        self._pending_mode_state[attr] = (value, now)  # type: ignore[assignment]
+        return seq
+
+    def _recompute_bb_mode_pending(self) -> None:
+        """Derive _pending_mode_state[mode] from surviving mode and power history."""
+        mode_history = self._bb_field_history.get(DeviceAttributes.mode)
+        if not mode_history:
+            self._pending_mode_state.pop(DeviceAttributes.mode, None)
+            return
+        latest_mode_val, latest_mode_at, latest_mode_seq = mode_history[-1]
+        power_history = self._bb_field_history.get(DeviceAttributes.power)
+        if (
+            power_history
+            and not power_history[-1][0]
+            and power_history[-1][2] > latest_mode_seq
+        ):
+            self._pending_mode_state.pop(DeviceAttributes.mode, None)
+            return
+        self._pending_mode_state[DeviceAttributes.mode] = (
+            latest_mode_val,
+            latest_mode_at,
+        )
+
+    def _confirm_bb_field(
+        self,
+        attr: DeviceAttributes,
+        confirmed_value: object = None,
+    ) -> None:
+        """Retire confirmed or expired pending state and history for attr."""
+        self._pending_mode_state.pop(attr, None)
+        self._bb_field_history.pop(attr, None)
+        self._bb_unconfirmed_baseline.pop(attr, None)
+        if (
+            attr == DeviceAttributes.power
+            and not confirmed_value
+            and DeviceAttributes.mode not in self._pending_mode_state
+        ):
+            self._bb_field_history.pop(DeviceAttributes.mode, None)
+            self._bb_unconfirmed_baseline.pop(DeviceAttributes.mode, None)
+        self._pending_mode_state_generation += 1
+
+    def _accept_bb_pending_value(
+        self,
+        attr: DeviceAttributes,
+        value: object,
+    ) -> bool:
+        """Return False if status value is stale against an active pending write."""
+        pending = self._pending_mode_state.get(attr)
+        if pending is not None:
+            expected, set_at = pending
+            if value == expected or time.monotonic() - set_at >= (
+                PENDING_MODE_STATE_TIMEOUT
+            ):
+                self._confirm_bb_field(attr, value)
+                return True
+            _LOGGER.debug(
+                "[%s] Ignoring stale %s status %s while awaiting %s",
+                self.device_id,
+                attr,
+                value,
+                expected,
+            )
+            return False
+        if (
+            attr == DeviceAttributes.mode
+            and DeviceAttributes.mode in self._bb_field_history
+            and (power_pending := self._pending_mode_state.get(DeviceAttributes.power))
+            is not None
+            and not power_pending[0]
+            and time.monotonic() - power_pending[1] < PENDING_MODE_STATE_TIMEOUT
+        ):
+            _LOGGER.debug(
+                "[%s] Ignoring %s status %s while power-off is pending",
+                self.device_id,
+                attr,
+                value,
+            )
+            return False
+        self._bb_field_history.pop(attr, None)
+        self._bb_unconfirmed_baseline.pop(attr, None)
+        generation_attrs = (
+            (
+                DeviceAttributes.power,
+                DeviceAttributes.mode,
+                DeviceAttributes.dry,
+                DeviceAttributes.fan_speed,
+                DeviceAttributes.aux_heating,
+                DeviceAttributes.aux_heat_mode,
+            )
+            if self._uses_bb_state_preservation
+            else (DeviceAttributes.power, DeviceAttributes.mode)
+        )
+        if attr in generation_attrs:
+            self._pending_mode_state_generation += 1
+        return True
+
+    def _rollback_bb_field(self, attr: DeviceAttributes, committed_seq: int) -> None:
+        """Remove committed_seq from attr's history and expose the survivor."""
+        history = self._bb_field_history.get(attr)
+        if not history:
+            return
+        remaining = [entry for entry in history if entry[2] != committed_seq]
+        if remaining:
+            self._bb_field_history[attr] = remaining
+            value, set_at, _ = remaining[-1]
+            self._attributes[attr] = value
+            if attr != DeviceAttributes.mode:
+                self._pending_mode_state[attr] = (value, set_at)
+        else:
+            self._bb_field_history.pop(attr, None)
+            self._pending_mode_state.pop(attr, None)
+            self._attributes[attr] = self._bb_unconfirmed_baseline.pop(attr)
+        if attr in (DeviceAttributes.power, DeviceAttributes.mode):
+            self._recompute_bb_mode_pending()
+        self._pending_mode_state_generation += 1
+
+    def _commit_bb_mode_state(
+        self,
+        cmd: MessageSubProtocolSet,
+        explicit_snapshot: dict[str, bool],
+        now: float,
+    ) -> tuple[list[tuple[DeviceAttributes, int]], dict[str, Any]]:
+        """Persist explicit BB fields independently after send."""
+        committed = [
+            (attr, self._record_bb_field(attr, getattr(cmd, attr.value), now))
+            for attr in (
+                DeviceAttributes.power,
+                DeviceAttributes.mode,
+                DeviceAttributes.dry,
+                DeviceAttributes.fan_speed,
+                DeviceAttributes.aux_heating,
+            )
+            if explicit_snapshot[attr.value]
+        ]
+        if explicit_snapshot[DeviceAttributes.aux_heating.value]:
+            aux_heating = bool(cmd.aux_heating)
+            aux_heat_mode = AUX_HEAT_MODE_AUX_HEAT if aux_heating else AUX_HEAT_MODE_OFF
+            committed.append(
+                (
+                    DeviceAttributes.aux_heat_mode,
+                    self._record_bb_field(
+                        DeviceAttributes.aux_heat_mode,
+                        aux_heat_mode,
+                        now,
+                    ),
+                ),
+            )
+        if (
+            explicit_snapshot[DeviceAttributes.power.value]
+            or explicit_snapshot[DeviceAttributes.mode.value]
+        ):
+            self._recompute_bb_mode_pending()
+        limit_updates = (
+            self._refresh_temperature_limits()
+            if explicit_snapshot[DeviceAttributes.mode.value]
+            else {}
+        )
+        if cmd.aux_heat_sync_updates is not None:
+            aux_heating = bool(cmd.aux_heating)
+            aux_heat_mode = AUX_HEAT_MODE_AUX_HEAT if aux_heating else AUX_HEAT_MODE_OFF
+            updates: dict[str, Any] = {
+                DeviceAttributes.aux_heating.value: aux_heating,
+                DeviceAttributes.aux_heat_mode.value: aux_heat_mode,
+                DeviceAttributes.dry.value: bool(cmd.dry),
+                DeviceAttributes.fan_speed.value: cmd.fan_speed,
+            }
+            if cmd.aux_heat_force_heat and aux_heat_mode != AUX_HEAT_MODE_OFF:
+                updates[DeviceAttributes.power.value] = True
+                updates[DeviceAttributes.mode.value] = HEAT_MODE
+            updates.update(limit_updates)
+            limit_updates = {}
+            cmd.aux_heat_sync_updates.clear()
+            cmd.aux_heat_sync_updates.update(updates)
+        if committed:
+            self._pending_mode_state_generation += 1
+        return committed, limit_updates
+
+    def _apply_bb_pending_mode_state(
+        self,
+        cmd: MessageSubProtocolSet,
+        explicit_snapshot: dict[str, bool],
+        now: float,
+    ) -> None:
+        """Resolve non-explicit BB fields from pending intent or cache."""
+        for attr in (
+            DeviceAttributes.power,
+            DeviceAttributes.mode,
+            DeviceAttributes.dry,
+            DeviceAttributes.fan_speed,
+            DeviceAttributes.aux_heating,
+        ):
+            if explicit_snapshot[attr.value]:
+                continue
+            setattr(cmd, attr.value, self._bb_effective_attr(attr, now))
+
+    def _bb_fresh_air_ready(self) -> bool:
+        """Return whether complete fresh-air state is ready on the active writer."""
+        if not self._model_capabilities.has_bb_fresh_air:
+            return True
+        with self._stream_state_lock:
+            writer = self._writer
+        with self._pending_mode_state_lock:
+            now = time.monotonic()
+            return self._bb_fresh_air_pending.is_known(writer) or all(
+                self._bb_fresh_air_pending.get(
+                    writer,
+                    exhaust,
+                    now,
+                    allow_offline=self._allows_cloud_pending,
+                )
+                is not None
+                for exhaust, _, _ in BB_FRESH_AIR_AXES
+            )
+
+    def _bb_fresh_air_effective_state(
+        self,
+        exhaust: bool,
+        power_attr: DeviceAttributes,
+        speed_attr: DeviceAttributes,
+        writer: "StreamWriter | None",
+        now: float,
+    ) -> tuple[bool, int]:
+        """Return pending fresh-air intent on the active writer or reported state."""
+        pending = self._bb_fresh_air_pending.get(
+            writer,
+            exhaust,
+            now,
+            allow_offline=self._allows_cloud_pending,
+        )
+        if pending is not None:
+            return pending
+        return bool(self._attributes[power_attr]), int(
+            self._attributes[speed_attr] or 0,
+        )
+
+    def _apply_bb_fresh_air_for_write(
+        self,
+        cmd: MessageSubProtocolSet,
+        writer: "StreamWriter | None",
+        now: float,
+    ) -> bool:
+        """Populate fresh-air fields when known; return whether status is confirmed."""
+        all_axes_known = self._bb_fresh_air_pending.is_known(writer) or all(
+            self._bb_fresh_air_pending.get(
+                writer,
+                exhaust,
+                now,
+                allow_offline=self._allows_cloud_pending,
+            )
+            is not None
+            for exhaust, _, _ in BB_FRESH_AIR_AXES
+        )
+        cmd.bb_fresh_air_known = all_axes_known
+        if not all_axes_known:
+            return False
+        for exhaust, power_attr, speed_attr in BB_FRESH_AIR_AXES:
+            power, speed = self._bb_fresh_air_effective_state(
+                exhaust,
+                power_attr,
+                speed_attr,
+                writer,
+                now,
+            )
+            setattr(cmd, f"bb_{power_attr}", power)
+            setattr(cmd, f"bb_{speed_attr}", speed)
+        return True
+
+    def _record_pending_bb_fresh_air(
+        self,
+        message: SubProtocolFreshAirSet,
+        writer: "StreamWriter | None",
+        now: float,
+    ) -> int:
+        """Keep a recent fresh-air command alive until BB status catches up."""
+        return self._bb_fresh_air_pending.record(
+            writer,
+            message.exhaust,
+            (message.power, message.speed),
+            BB_FRESH_AIR_WRITE_GRACE_PERIOD,
+            now,
+        )
+
+    def _confirm_bb_fresh_air(
+        self,
+        message: MessageACResponse,
+        writer: "StreamWriter | None",
+    ) -> None:
+        """Retire confirmed or expired fresh-air pending entries from BB status."""
+        if not hasattr(message, "bb_fresh_air_power"):
+            return
+        if not self._bb_fresh_air_pending.mark_known(writer):
+            return
+        response_attributes = vars(message)
+        now = time.monotonic()
+        exhaust_confirmed_seq: int | None = None
+        for exhaust, reported_power, reported_speed in (
+            (
+                True,
+                response_attributes["bb_fresh_air_exhaust_power"],
+                response_attributes["bb_fresh_air_exhaust_speed"],
+            ),
+            (
+                False,
+                response_attributes["bb_fresh_air_power"],
+                response_attributes["bb_fresh_air_fan_speed"],
+            ),
+        ):
+            if exhaust:
+                for (
+                    (hist_power, hist_speed),
+                    hist_deadline,
+                    hist_seq,
+                ) in self._bb_fresh_air_pending.history_for(True):
+                    if (
+                        hist_power
+                        and now < hist_deadline
+                        and reported_power is True
+                        and reported_speed == hist_speed
+                    ):
+                        exhaust_confirmed_seq = max(
+                            exhaust_confirmed_seq or 0,
+                            hist_seq,
+                        )
+                if exhaust_confirmed_seq is not None:
+                    self._bb_fresh_air_pending.prune_before(
+                        True,
+                        exhaust_confirmed_seq + 1,
+                    )
+            elif exhaust_confirmed_seq is not None:
+                # Turning exhaust on via C0/02 can clear intake on 23096633;
+                # prune every older intake entry from rollback history too,
+                # while keeping newer intake commands intact.
+                self._bb_fresh_air_pending.prune_before(False, exhaust_confirmed_seq)
+            pending = self._bb_fresh_air_pending.entries.get(exhaust)
+            if pending is None:
+                continue
+            (power, speed), deadline, _ = pending
+            matched = reported_power is power and reported_speed == speed
+            if now >= deadline or matched:
+                self._bb_fresh_air_pending.pop(exhaust)
+
+    def _bb_aux_heating_for_full_write(
+        self,
+        writer: "StreamWriter | None",
+        now: float,
+    ) -> bool:
+        """Keep a recent PTC single-control write in subsequent full writes."""
+        pending = self._bb_aux_heating_pending.get(
+            writer,
+            "ptc",
+            now,
+            allow_offline=self._allows_cloud_pending,
+        )
+        if pending is not None:
+            return pending
+        return bool(self._bb_effective_attr(DeviceAttributes.aux_heating, now))
+
+    def _confirm_bb_aux_heating(
+        self,
+        message: MessageACResponse,
+        writer: "StreamWriter | None",
+    ) -> None:
+        """Retire confirmed or expired pending PTC state from BB status."""
+        if message.body_type != ListTypes.BB:
+            return
+        now = time.monotonic()
+        if self._bb_aux_heating_pending.matches_writer(
+            writer,
+            allow_offline=self._allows_cloud_pending,
+        ):
+            pending = self._bb_aux_heating_pending.entries.get("ptc")
+            if (
+                pending is not None
+                and hasattr(message, "aux_heating")
+                and (message.aux_heating is pending[0] or now >= pending[1])
+            ):
+                self._bb_aux_heating_pending.pop("ptc")
 
     def _bb_airflow_for_write(
         self,
         swing_attr: DeviceAttributes,
         angle_attr: DeviceAttributes,
-        pending: tuple[bool, int, float] | None,
+        pending: tuple[tuple[bool, int], float, int] | None,
         now: float,
     ) -> tuple[bool, int]:
         """Return the current intent for an axis, or its last reported state."""
-        if pending is not None and now < pending[2]:
-            return pending[0], pending[1]
+        if pending is not None and now < pending[1]:
+            return pending[0]
         return (
             bool(self._attributes[swing_attr]),
             self._bb_airflow_raw_angles.get(angle_attr, 0),
         )
 
-    def _update_bb_airflow(self, message: MessageACResponse) -> None:
+    def _update_bb_airflow(
+        self,
+        message: MessageACResponse,
+        writer: "StreamWriter | None",
+    ) -> None:
         """Keep raw grades for full writes and retire confirmed or expired axes."""
         now = time.monotonic()
+        active_pending = self._bb_airflow_pending.active_entries(
+            writer,
+            allow_offline=self._allows_cloud_pending,
+        )
         for swing_attr, angle_attr in BB_AIRFLOW_AXES:
             reported_angle = getattr(message, f"bb_{angle_attr}", None)
             if reported_angle is not None:
                 # A grade outside the app's five presets still needs to survive
                 # an unrelated full-state BB write.
                 self._bb_airflow_raw_angles[angle_attr] = reported_angle
-            pending = self._pending_bb_airflow.get(swing_attr)
+            pending = active_pending.get(swing_attr)
             if pending is None:
                 continue
-            swing, angle, deadline = pending
+            (swing, angle), deadline, _ = pending
             if now >= deadline or (
                 getattr(message, swing_attr, None) == swing and reported_angle == angle
             ):
-                self._pending_bb_airflow.pop(swing_attr)
+                self._bb_airflow_pending.pop(swing_attr)
 
     def make_subprotocol_fresh_air_set(
         self,
@@ -2299,24 +3633,34 @@ class MideaACDevice(MideaDevice):
             if exhaust
             else DeviceAttributes.fresh_air_mode
         )
-        current_speed = int(
-            self._attributes[speed_attribute]
-            or (
-                # Intake can safely fall back to "medium"; exhaust must use a
-                # speed present in _bb_fresh_air_exhaust_speeds.
-                BB_FRESH_AIR_EXHAUST_DEFAULT_SPEED
-                if exhaust
-                else BB_FRESH_AIR_DEFAULT_SPEED
-            ),
+        with self._stream_state_lock:
+            writer = self._writer
+        with self._pending_mode_state_lock:
+            effective_power, effective_speed = self._bb_fresh_air_effective_state(
+                exhaust,
+                power_attribute,
+                speed_attribute,
+                writer,
+                time.monotonic(),
+            )
+        current_speed = effective_speed or (
+            # Intake can safely fall back to "medium"; exhaust must use a
+            # speed present in _bb_fresh_air_exhaust_speeds.
+            BB_FRESH_AIR_EXHAUST_DEFAULT_SPEED
+            if exhaust
+            else BB_FRESH_AIR_DEFAULT_SPEED
         )
-        power = bool(self._attributes[power_attribute])
+        power = effective_power
         speed = current_speed
+        inherit_speed = False
         if attr == power_attribute:
             power = bool(value)
+            inherit_speed = True
         elif attr == speed_attribute:
             requested_speed = max(0, min(int(value), 100))
             power = requested_speed > 0
             speed = requested_speed or current_speed
+            inherit_speed = requested_speed == 0
         elif attr == mode_attribute:
             requested_speed = self.get_dict_key_by_value(
                 "_bb_fresh_air_exhaust_speeds"
@@ -2327,11 +3671,15 @@ class MideaACDevice(MideaDevice):
             if requested_speed is not None:
                 power = requested_speed > 0
                 speed = requested_speed or current_speed
+                inherit_speed = requested_speed == 0
+            else:
+                inherit_speed = True
         return SubProtocolFreshAirSet(
             self._message_protocol_version,
             power,
             speed,
             exhaust=exhaust,
+            inherit_speed=inherit_speed,
         )
 
     def make_standard_bb_fresh_air_set(
@@ -2341,18 +3689,28 @@ class MideaACDevice(MideaDevice):
     ) -> MessageSubProtocolSet:
         """Build the model-gated full BB fresh-air control frame."""
         message = self.make_subprotocol_message_set()
-        power = bool(self._attributes[DeviceAttributes.fresh_air_power])
-        current_speed = max(
-            1,
-            int(self._attributes[DeviceAttributes.fresh_air_fan_speed] or 1),
-        )
+        with self._stream_state_lock:
+            writer = self._writer
+        with self._pending_mode_state_lock:
+            effective = self._standard_fresh_air_for_write(writer, time.monotonic())
+        if effective is not None:
+            power, current_speed = effective
+        else:
+            power = bool(self._attributes[DeviceAttributes.fresh_air_power])
+            current_speed = max(
+                1,
+                int(self._attributes[DeviceAttributes.fresh_air_fan_speed] or 1),
+            )
         speed = current_speed
+        inherit_speed = False
         if attr == DeviceAttributes.fresh_air_power:
             power = bool(value)
+            inherit_speed = True
         elif attr == DeviceAttributes.fresh_air_fan_speed:
             requested_speed = max(0, min(int(value), 100))
             power = requested_speed > 0
             speed = requested_speed or current_speed
+            inherit_speed = requested_speed == 0
         else:
             requested_speed = self.get_dict_key_by_value(
                 "_fresh_air_fan_speeds",
@@ -2361,11 +3719,15 @@ class MideaACDevice(MideaDevice):
             if requested_speed is not None:
                 power = requested_speed > 0
                 speed = requested_speed or current_speed
+                inherit_speed = requested_speed == 0
+            else:
+                inherit_speed = True
         message.fresh_air_mode = (
             BB_STANDARD_FRESH_AIR_ON if power else BB_STANDARD_FRESH_AIR_OFF
         )
         message.fresh_air_fan_speed = speed
         message.standard_fresh_air_control = True
+        message.standard_fresh_air_inherit_speed = inherit_speed
         return message
 
     def make_timer_message_set(
@@ -2456,10 +3818,12 @@ class MideaACDevice(MideaDevice):
         message.aux_heating = aux_heat
         if isinstance(message, StateSet):
             message.independent_ptc = aux_only
-        elif aux_only:
-            # BB subprotocol has no independent_ptc field; fall back to the
-            # ordinary PTC flag so "aux_only" still enables electric heat.
-            message.aux_heating = True
+        else:
+            message.aux_heating_explicit = True
+            if aux_only:
+                # BB subprotocol has no independent_ptc field; fall back to the
+                # ordinary PTC flag so "aux_only" still enables electric heat.
+                message.aux_heating = True
         if aux_heat or aux_only:
             message.power = True
             message.mode = HEAT_MODE
@@ -2467,8 +3831,23 @@ class MideaACDevice(MideaDevice):
             # dry flag (byte 9, bit 0x04) so a cached DRY state cannot block
             # the mode change, and force fan_speed to AUTO when leaving DRY.
             message.dry = False
-            if self._attributes[DeviceAttributes.mode] == DRY_MODE:
+            if isinstance(message, MessageSubProtocolSet):
+                message.explicit_fields.update(
+                    (
+                        DeviceAttributes.power.value,
+                        DeviceAttributes.mode.value,
+                        DeviceAttributes.dry.value,
+                    ),
+                )
+            if (
+                isinstance(message, MessageSubProtocolSet)
+                and self._uses_bb_state_preservation
+            ):
+                message.auto_fan_if_leaving_dry = True
+            elif self._attributes[DeviceAttributes.mode] == DRY_MODE:
                 message.fan_speed = 102
+                if isinstance(message, MessageSubProtocolSet):
+                    message.explicit_fields.add(DeviceAttributes.fan_speed.value)
         # The cache is synchronized by _sync_aux_heat_cache after a successful
         # send, so a failed build_send does not leave power/mode committed.
         return message
@@ -2761,6 +4140,30 @@ class MideaACDevice(MideaDevice):
                 if sent_fresh_air[0]:
                     self._sync_active_air_speed(speed)
 
+    def _send_set_attribute_message(
+        self,
+        message: MessageRequest,
+        *,
+        attr: str,
+        aux_heat_cache_sync: bool,
+        force_heat: bool,
+    ) -> tuple[bool, bool]:
+        """Send a set_attribute command, deferring BB cache/limit updates."""
+        if (
+            aux_heat_cache_sync
+            and isinstance(message, MessageSubProtocolSet)
+            and self._uses_bb_state_preservation
+        ):
+            message.aux_heat_sync_updates = {}
+            message.aux_heat_force_heat = force_heat
+            self.build_send(message)
+            return True, False
+        if attr == DeviceAttributes.mode and self._uses_bb_state_preservation:
+            self.build_send(message)
+            return False, True
+        self.build_send(message)
+        return False, False
+
     def set_attribute(self, attr: str, value: bool | float | str) -> None:  # noqa: C901
         """Midea AC device set attribute."""
         self.reject_toshiba_write()
@@ -2769,14 +4172,18 @@ class MideaACDevice(MideaDevice):
             and attr == DeviceAttributes.follow_me
         ):
             enabled = bool(value)
+            # Pending intent is published only inside _send_bb_single_control's
+            # confirm_write callback so failed or dropped writes never stick.
             self.build_send(
                 SubProtocolWiredFollowMeSet(self._message_protocol_version, enabled),
             )
-            # Do not publish an optimistic state to listeners. Only use it to
-            # avoid undoing this command in a subsequent full-state write.
-            self._pending_wired_follow_me = (
-                enabled,
-                time.monotonic() + WIRED_FOLLOW_ME_WRITE_GRACE_PERIOD,
+            return
+        if (
+            self._model_capabilities.has_bb_ptc_single_control
+            and attr == DeviceAttributes.aux_heating
+        ):
+            self.build_send(
+                SubProtocolAuxHeatingSet(self._message_protocol_version, bool(value)),
             )
             return
         # if nat a sensor
@@ -2839,7 +4246,23 @@ class MideaACDevice(MideaDevice):
             DeviceAttributes.outdoor_fan_actual_speed,
             DeviceAttributes.compressor_power,
         ]:
-            if attr == DeviceAttributes.power and not bool(value):
+            if (
+                attr in {DeviceAttributes.power, DeviceAttributes.mode}
+                and not self._bb_fresh_air_ready()
+            ):
+                _LOGGER.debug(
+                    "[%s] BB fresh-air state incomplete; skipping %s write and "
+                    "queuing status refresh",
+                    self.device_id,
+                    attr,
+                )
+                self.queue_refresh()
+                return
+            if (
+                attr == DeviceAttributes.power
+                and not bool(value)
+                and not self._uses_bb_state_preservation
+            ):
                 previous_mode_state = self._clear_pending_mode_state()
             if attr == DeviceAttributes.prompt_tone:
                 self._attributes[DeviceAttributes.prompt_tone] = value
@@ -2929,6 +4352,8 @@ class MideaACDevice(MideaDevice):
                 message = self.make_message_uniq_set()
                 self._reset_exclusive_modes(message, attr)
                 setattr(message, str(attr), value)
+                if isinstance(message, MessageSubProtocolSet):
+                    message.explicit_fields.add(str(attr))
                 aux_heat_cache_sync = self._apply_legacy_aux_heating(message, attr)
                 self._clear_timers_on_power_change(message, attr, value)
                 if attr == DeviceAttributes.mode:
@@ -2939,8 +4364,25 @@ class MideaACDevice(MideaDevice):
                     # when transitioning from DRY mode to other modes
                     message.dry = False
                     # Force fan_speed to AUTO when leaving DRY mode
-                    if self._attributes[DeviceAttributes.mode] == DRY_MODE:
+                    if (
+                        isinstance(message, MessageSubProtocolSet)
+                        and self._uses_bb_state_preservation
+                    ):
+                        if value != DRY_MODE:
+                            message.auto_fan_if_leaving_dry = True
+                    elif self._attributes[DeviceAttributes.mode] == DRY_MODE:
                         message.fan_speed = 102
+                        if isinstance(message, MessageSubProtocolSet):
+                            message.explicit_fields.add(
+                                DeviceAttributes.fan_speed.value,
+                            )
+                    if isinstance(message, MessageSubProtocolSet):
+                        message.explicit_fields.update(
+                            (
+                                DeviceAttributes.power.value,
+                                DeviceAttributes.dry.value,
+                            ),
+                        )
                     # Optimistically reflect the commanded state in the cache so
                     # an immediate follow-up write (e.g. set_target_temperature,
                     # which serializes a full packet from make_message_uniq_set)
@@ -2948,16 +4390,27 @@ class MideaACDevice(MideaDevice):
                     # follow-up reuses the stale last-confirmed power=False and
                     # turns the unit back off before the mode response arrives.
                     # https://github.com/midea-lan/midea-local/issues/495
-                    previous_mode_state = self._set_pending_mode_state(int(value))
+                    # Defer mode-state publication until confirm_write() for BB
+                    # fresh-air devices so skipped or failed queued writes never
+                    # leave stale optimistic power/mode behind.
+                    if not self._uses_bb_state_preservation:
+                        previous_mode_state = self._set_pending_mode_state(int(value))
         if message is not None:
             try:
-                self.build_send(message)
+                aux_heat_cache_deferred, mode_limit_deferred = (
+                    self._send_set_attribute_message(
+                        message,
+                        attr=attr,
+                        aux_heat_cache_sync=aux_heat_cache_sync,
+                        force_heat=force_heat,
+                    )
+                )
             except Exception:
                 if previous_mode_state is not None:
                     self._restore_pending_mode_state(previous_mode_state)
                 raise
             self._mirror_sent_air_records(message)
-            if attr == DeviceAttributes.mode:
+            if attr == DeviceAttributes.mode and not mode_limit_deferred:
                 temperature_limit_updates = (
                     self._refresh_temperature_limits_after_mode_change(
                         previous_mode,
@@ -2969,9 +4422,13 @@ class MideaACDevice(MideaDevice):
             if attr == DeviceAttributes.follow_me:
                 self._attributes[DeviceAttributes.follow_me] = bool(value)
                 self.update_all({DeviceAttributes.follow_me.value: bool(value)})
-            if aux_heat_cache_sync and isinstance(
-                message,
-                MessageSubProtocolSet | StateSet,
+            if (
+                aux_heat_cache_sync
+                and not aux_heat_cache_deferred
+                and isinstance(
+                    message,
+                    MessageSubProtocolSet | StateSet,
+                )
             ):
                 self._sync_aux_heat_cache(message, force_heat=force_heat)
             if optimistic_self_clean is not None:
@@ -2989,6 +4446,14 @@ class MideaACDevice(MideaDevice):
     ) -> None:
         """Midea AC device set target temperature."""
         self.reject_toshiba_write()
+        if mode is not None and not self._bb_fresh_air_ready():
+            _LOGGER.debug(
+                "[%s] BB fresh-air state incomplete; skipping target temperature "
+                "mode change and queuing status refresh",
+                self.device_id,
+            )
+            self.queue_refresh()
+            return
         message: MessageSubProtocolSet | StateSet = self.make_message_uniq_set()
         message.target_temperature = target_temperature
         previous_mode_state: (
@@ -3004,7 +4469,12 @@ class MideaACDevice(MideaDevice):
         if mode is not None:
             message.power = True
             message.mode = mode
-            previous_mode_state = self._set_pending_mode_state(mode)
+            if isinstance(message, MessageSubProtocolSet):
+                message.explicit_fields.update(
+                    (DeviceAttributes.power.value, DeviceAttributes.mode.value),
+                )
+            if not self._uses_bb_state_preservation:
+                previous_mode_state = self._set_pending_mode_state(mode)
         try:
             self.build_send(message)
         except Exception:

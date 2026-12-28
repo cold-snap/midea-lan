@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import logging
+import threading
 import time
 from collections.abc import Callable, Coroutine
 from enum import IntEnum, StrEnum
@@ -287,6 +288,7 @@ class MideaDevice:
         # and synchronous session publication/reset; never hold this lock while
         # writing or awaiting network I/O.
         self._stream_state_lock = Lock()
+        self._cloud_dispatch_local = threading.local()
         self._ip_address = kwargs["ip_address"]
         self._port = kwargs["port"]
         self._security = LocalSecurity()
@@ -699,9 +701,14 @@ class MideaDevice:
         with self._stream_state_lock:
             if endpoint != (self._ip_address, self._port):
                 raise SocketException("endpoint changed during connect")
+            writer_changed = self._writer is not writer
             self._reader = reader
             self._writer = writer
             self._stream_loop = stream_loop
+            if writer_changed:
+                # Invalidate in-flight fallback cloud replies and error
+                # callbacks whenever the active stream writer changes.
+                self._cloud_send_generation += 1
             if (
                 self._device_protocol_version == ProtocolVersion.V1
                 and not self._tls_enabled
@@ -712,6 +719,8 @@ class MideaDevice:
                 )
                 # Block sends until a requested V1 login selects its framing.
                 self._legacy_login_pending = legacy_login
+        if writer_changed:
+            self._on_lan_connected()
 
     def _close_failed_connection(self, writer: asyncio.StreamWriter | None) -> None:
         """Release only the failed attempt's stream after a reconnect."""
@@ -1372,6 +1381,82 @@ class MideaDevice:
         """Serialize and send, optionally acknowledging the stream write."""
         self._build_send(cmd, query, on_sent)
 
+    def _build_cloud_send(
+        self,
+        cloud_send_factory: Callable[[bytes], Coroutine[Any, Any, bytes | None]],
+        data: bytes,
+        on_sent: Callable[[], None] | None,
+        *,
+        on_cloud_error: Callable[[], None] | None = None,
+    ) -> None:
+        """Schedule a cloud transparent send on-loop or from an off-loop thread."""
+        tracker = on_sent if isinstance(on_sent, SendTracker) else None
+        # Pick the loop that will run the cloud coroutine *before* creating
+        # it, so no un-awaited coroutine is left behind on any early exit.
+        # The cloud branch is only reached with no socket, and connect()/
+        # close_socket() set and clear _reader and _stream_loop together, so
+        # _stream_loop is always None here; the live event loop is whatever
+        # is running this call (refresh_status awaits build_send on the
+        # device loop). An off-loop caller (set_attribute from an executor
+        # thread) with no socket has no loop to marshal the send onto -- that
+        # socketless cloud-only run mode is a follow-up PR -- so reject it
+        # explicitly instead of dropping the command. A LAN-reachable device
+        # never enters this branch (self._reader is not None).
+        loop = _running_loop()
+        if loop is None:
+            if self._cloud_only and self._is_run and self._loop is not None:
+                with self._stream_state_lock:
+                    generation = self._cloud_send_generation
+                coro = cloud_send_factory(data)
+                # Fire-and-forget across threads. The returned
+                # concurrent.futures.Future is intentionally discarded:
+                # calling .result() would block the executor thread on the
+                # cloud round-trip.
+                runner = self._run_cloud_send_and_dispatch(
+                    coro,
+                    None,
+                    generation,
+                    tracker,
+                    on_error=on_cloud_error,
+                )
+                try:
+                    future = asyncio.run_coroutine_threadsafe(runner, self._loop)
+                except BaseException:
+                    runner.close()
+                    coro.close()
+                    raise
+                if tracker is not None:
+                    future.add_done_callback(tracker.cloud_finished)
+                return
+            _LOGGER.debug(
+                "[%s] cloud send requested off the event loop with no "
+                "usable cloud loop (not cloud-only, already closed, or no "
+                "captured loop); rejecting",
+                self._device_id,
+            )
+            raise SocketException
+        reply_future: asyncio.Future[bytes | None] = loop.create_future()
+        self._cloud_reply_future = reply_future
+        generation = self._cloud_send_generation
+        coro = cloud_send_factory(data)
+        runner = self._run_cloud_send_and_dispatch(
+            coro,
+            reply_future,
+            generation,
+            tracker,
+            on_error=on_cloud_error,
+        )
+        try:
+            task = loop.create_task(runner)
+        except BaseException:
+            runner.close()
+            coro.close()
+            if not reply_future.done():
+                reply_future.set_result(None)
+            raise
+        if tracker is not None:
+            task.add_done_callback(tracker.cloud_finished)
+
     def _build_send(
         self,
         cmd: MessageRequest,
@@ -1379,94 +1464,32 @@ class MideaDevice:
         on_sent: Callable[[], None] | None,
         *,
         lan_only: bool = False,
+        reject_lan: bool = False,
+        on_cloud_error: Callable[[], None] | None = None,
     ) -> None:
         data = cmd.serialize()
         _LOGGER.debug("[%s] Sending: %s, query is %s", self._device_id, cmd, query)
+        if reject_lan:
+            with self._stream_state_lock:
+                has_conn = self._reader is not None or self._writer is not None
+            if has_conn:
+                raise SocketException("Connection changed during BB send")
         # LAN-first fallback: use cloud only when there is genuinely no open
         # socket.  A connected device (self._reader is not None) always uses
         # the socket paths below, regardless of self._available, so a brief
         # window between connect() and check_protocol completing never
         # spuriously diverts a live connection to the cloud.
-        if (
-            not lan_only
-            and self._cloud_send_factory is not None
-            and self._reader is None
-        ):
-            tracker = on_sent if isinstance(on_sent, SendTracker) else None
-            # Pick the loop that will run the cloud coroutine *before* creating
-            # it, so no un-awaited coroutine is left behind on any early exit.
-            # The cloud branch is only reached with no socket, and connect()/
-            # close_socket() set and clear _reader and _stream_loop together, so
-            # _stream_loop is always None here; the live event loop is whatever
-            # is running this call (refresh_status awaits build_send on the
-            # device loop). An off-loop caller (set_attribute from an executor
-            # thread) with no socket has no loop to marshal the send onto -- that
-            # socketless cloud-only run mode is a follow-up PR -- so reject it
-            # explicitly instead of dropping the command. A LAN-reachable device
-            # never enters this branch (self._reader is not None).
-            loop = _running_loop()
-            if loop is None:
-                # Off the device event loop: a synchronous set_attribute from a
-                # Home Assistant executor thread. With no socket to write to,
-                # only a cloud-only device can honor the send -- marshal it onto
-                # the captured device loop and return without waiting. The
-                # executor thread must not block on the cloud round-trip, and a
-                # set expects no synchronous reply (state refreshes on the next
-                # periodic poll), so no _cloud_reply_future is created. A device
-                # that is not cloud-only, has no captured loop, or has already
-                # been closed (_is_run is False, e.g. a late set after close())
-                # has nowhere to run the coroutine, so reject the send
-                # explicitly rather than drop it.
-                if self._cloud_only and self._is_run and self._loop is not None:
-                    # Snapshot the generation under the same lock close_socket
-                    # bumps it in, so a reply landing after a reset is dropped.
-                    with self._stream_state_lock:
-                        generation = self._cloud_send_generation
-                    coro = self._cloud_send_factory(bytes(data))
-                    # Fire-and-forget across threads. The returned
-                    # concurrent.futures.Future is intentionally discarded:
-                    # calling .result() would block the executor thread on the
-                    # cloud round-trip.
-                    future = asyncio.run_coroutine_threadsafe(
-                        self._run_cloud_send_and_dispatch(
-                            coro,
-                            None,
-                            generation,
-                            tracker,
-                        ),
-                        self._loop,
-                    )
-                    if tracker is not None:
-                        future.add_done_callback(tracker.cloud_finished)
-                    return
-                _LOGGER.debug(
-                    "[%s] cloud send requested off the event loop with no "
-                    "usable cloud loop (not cloud-only, already closed, or no "
-                    "captured loop); rejecting",
-                    self._device_id,
-                )
-                raise SocketException
-            # On the device event loop (e.g. refresh_status -> _run_refresh).
-            # Fire-and-forget: the task dispatches any reply and resolves
-            # _cloud_reply_future so _await_query_reply can wait for the cloud
-            # answer instead of immediately failing with SocketException.
-            reply_future: asyncio.Future[bytes | None] = loop.create_future()
-            self._cloud_reply_future = reply_future
-            # Snapshot the connection generation so a reply that lands after an
-            # intervening close_socket() is recognized as stale and dropped.
-            generation = self._cloud_send_generation
-            coro = self._cloud_send_factory(bytes(data))
-            task = loop.create_task(
-                self._run_cloud_send_and_dispatch(
-                    coro,
-                    reply_future,
-                    generation,
-                    tracker,
-                ),
+        cloud_send_factory = self._cloud_send_factory
+        if not lan_only and cloud_send_factory is not None and self._reader is None:
+            self._build_cloud_send(
+                cloud_send_factory,
+                bytes(data),
+                on_sent,
+                on_cloud_error=on_cloud_error,
             )
-            if tracker is not None:
-                task.add_done_callback(tracker.cloud_finished)
             return
+        if reject_lan:
+            raise SocketException("Connection changed during BB send")
         if self._tls_enabled:
             # The TLS transport CCM-wraps the bare appliance frame directly; it
             # does not use the ``5a5a0111`` V1 transport envelope (that wrapper
@@ -1522,6 +1545,8 @@ class MideaDevice:
         reply_future: asyncio.Future[bytes | None] | None,
         generation: int,
         tracker: SendTracker | None = None,
+        *,
+        on_error: Callable[[], None] | None = None,
     ) -> None:
         """Await the cloud-send coroutine, dispatch any reply, resolve the future.
 
@@ -1551,37 +1576,68 @@ class MideaDevice:
         """
         reply: bytes | None = None
         try:
-            reply = await coro
-            if tracker is not None:
-                tracker()
-            # Skip dispatch when the waiter already gave up (future cancelled on
-            # probe timeout) or the connection was reset since scheduling (stale
-            # generation); a reply from an abandoned attempt must not update
-            # device state. An off-loop set has no future (None), so only the
-            # cancelled check is skipped for it, never the generation check.
-            if (
-                reply
-                and (reply_future is None or not reply_future.cancelled())
-                and generation == self._cloud_send_generation
-            ):
-                _LOGGER.debug(
-                    "[%s][cloud] reply dispatched (%d bytes)",
+            try:
+                reply = await coro
+            except asyncio.CancelledError:
+                if on_error is not None and generation == self._cloud_send_generation:
+                    on_error()
+                raise
+            except Exception:
+                # A cloud transport/decode error must surface to the waiter as
+                # "no reply" (handled like a LAN timeout), not propagate off the
+                # detached task where no one retrieves it.
+                _LOGGER.exception(
+                    "[%s][cloud] transparent send failed",
                     self._device_id,
-                    len(reply),
                 )
-                self._dispatch_decoded_message(reply)
-                # A current-generation reply that updated state proves the cloud
-                # link is live; cloud-only availability is derived from this.
-                self._mark_cloud_reply()
-        except Exception:
-            # A cloud transport/decode error must surface to the waiter as "no
-            # reply" (handled like a LAN timeout), not propagate off the
-            # detached task where no one retrieves it.
-            _LOGGER.exception(
-                "[%s][cloud] transparent send failed",
-                self._device_id,
-            )
-            reply = None
+                if on_error is not None and generation == self._cloud_send_generation:
+                    on_error()
+                reply = None
+            else:
+                if tracker is not None:
+                    tracker()
+                # Skip dispatch when the waiter already gave up (future cancelled
+                # on probe timeout) or the connection was reset since scheduling
+                # (stale generation); a reply from an abandoned attempt must not
+                # update device state. An off-loop set has no future (None), so
+                # only the cancelled check is skipped for it, never the
+                # generation check.
+                if (
+                    reply
+                    and (reply_future is None or not reply_future.cancelled())
+                    and generation == self._cloud_send_generation
+                ):
+                    _LOGGER.debug(
+                        "[%s][cloud] reply dispatched (%d bytes)",
+                        self._device_id,
+                        len(reply),
+                    )
+                    try:
+                        prev_gen = getattr(
+                            self._cloud_dispatch_local,
+                            "generation",
+                            None,
+                        )
+                        self._cloud_dispatch_local.generation = generation
+                        try:
+                            consumed = self._dispatch_decoded_message(reply)
+                        finally:
+                            self._cloud_dispatch_local.generation = prev_gen
+                        if consumed is False:
+                            reply = None
+                        else:
+                            # A current-generation reply that was accepted
+                            # proves the cloud link is live; cloud-only
+                            # availability is derived from this.
+                            self._mark_cloud_reply()
+                    except Exception:
+                        # Subscriber/dispatch errors must not roll back a
+                        # cloud write that already reached the transport.
+                        _LOGGER.exception(
+                            "[%s][cloud] reply dispatch failed",
+                            self._device_id,
+                        )
+                        reply = None
         finally:
             # An off-loop set passes no future; there is nothing to resolve.
             if reply_future is not None and not reply_future.done():
@@ -2126,13 +2182,51 @@ class MideaDevice:
             return False
         return True
 
-    def _dispatch_decoded_message(self, decrypted: bytes) -> None:
+    def _is_valid_appliance_reply(self, _decrypted: bytes) -> bool:
+        """Return False for structurally incomplete frames during dispatch."""
+        return True
+
+    def _process_and_publish_message(
+        self,
+        msg: bytes,
+        *,
+        expected_generation: int | None = None,
+    ) -> bool:
+        """Decode one validated appliance frame and publish any status update."""
+        if (
+            expected_generation is not None
+            and expected_generation != self._cloud_send_generation
+        ):
+            return False
+        status = self.process_message(msg)
+        if len(status) > 0:
+            self.update_all(status)
+        else:
+            _LOGGER.debug("[%s] Unidentified protocol", self._device_id)
+        return True
+
+    def _dispatch_decoded_message(
+        self,
+        decrypted: bytes,
+        *,
+        count_short_as_consumed: bool = False,
+        expected_generation: int | None = None,
+    ) -> bool:
         """Pre-process and dispatch one decrypted appliance frame."""
         cont = True
         if self._appliance_query:
+            if len(decrypted) <= MESSAGE_TYPE_INDEX:
+                _LOGGER.debug(
+                    "[%s] Ignoring short message: %s",
+                    self._device_id,
+                    decrypted.hex(),
+                )
+                return count_short_as_consumed
             cont = self.pre_process_message(bytearray(decrypted))
         if not cont:
-            return
+            return True
+        if not self._is_valid_appliance_reply(decrypted):
+            return False
         _LOGGER.debug(
             "[%s] process message %s for device %s,"
             "model %s, subtype %s, "
@@ -2145,11 +2239,14 @@ class MideaDevice:
             self._device_protocol_version,
             self._message_protocol_version,
         )
-        status = self.process_message(decrypted)
-        if len(status) > 0:
-            self.update_all(status)
-        else:
-            _LOGGER.debug("[%s] Unidentified protocol", self._device_id)
+        return self._process_and_publish_message(
+            decrypted,
+            expected_generation=(
+                expected_generation
+                if expected_generation is not None
+                else getattr(self._cloud_dispatch_local, "generation", None)
+            ),
+        )
 
     def _parse_tls_message(self, msg: bytes) -> MessageResult:
         """Decode buffered AES-128-CCM MSWifiDatagrams and dispatch each one.
@@ -2202,8 +2299,11 @@ class MideaDevice:
                 # Handshake replies carry no appliance payload.
                 continue
             try:
-                self._dispatch_decoded_message(parsed.body)
-                dispatched = True
+                if self._dispatch_decoded_message(
+                    parsed.body,
+                    count_short_as_consumed=True,
+                ):
+                    dispatched = True
             except Exception:
                 _LOGGER.exception(
                     "[%s] Error in process TLS message %s",
@@ -2241,37 +2341,16 @@ class MideaDevice:
                     len(frame),
                     frame_result(frame),
                 )
-            else:
-                self._dispatch_appliance_frame(bytearray(payload))
+            elif self._dispatch_appliance_frame(bytearray(payload)):
                 result = MessageResult.SUCCESS
         return result
 
-    def _dispatch_appliance_frame(self, decrypted: bytearray) -> None:
+    def _dispatch_appliance_frame(self, decrypted: bytearray) -> bool:
         try:
-            cont = True
-            if self._appliance_query:
-                cont = self.pre_process_message(decrypted)
-            if cont:
-                _LOGGER.debug(
-                    "[%s] process message %s for device %s,"
-                    "model %s, subtype %s, "
-                    "device protocol %s, message protocol %s",
-                    self._device_id,
-                    decrypted.hex(),
-                    self._device_name,
-                    self._model,
-                    self._subtype,
-                    self._device_protocol_version,
-                    self._message_protocol_version,
-                )
-                status = self.process_message(bytes(decrypted))
-                if len(status) > 0:
-                    self.update_all(status)
-                else:
-                    _LOGGER.debug(
-                        "[%s] Unidentified protocol",
-                        self._device_id,
-                    )
+            return self._dispatch_decoded_message(
+                bytes(decrypted),
+                count_short_as_consumed=True,
+            )
         except Exception:
             _LOGGER.exception(
                 "[%s] Error in process message %s, "
@@ -2284,6 +2363,7 @@ class MideaDevice:
                 self._device_protocol_version,
                 self._message_protocol_version,
             )
+            return True
 
     def parse_message(self, msg: bytes) -> MessageResult:
         """Parse message."""
@@ -2302,19 +2382,24 @@ class MideaDevice:
             messages, self._buffer = self.fetch_v2_message(self._buffer + msg)
         if len(messages) == 0:
             return MessageResult.PADDING
+        dispatched = False
+        rejected = False
         for message in messages:
             if message == b"ERROR":
                 return MessageResult.ERROR
             payload_len = message[4] + (message[5] << 8) - 56
             payload_type = message[2] + (message[3] << 8)
             if payload_type in [0x1001, 0x0001]:
-                pass
+                dispatched = True
             elif len(message) > MIN_MSG_LENGTH:
                 cryptographic = bytes(message[40:-16])
                 if payload_len % 16 == 0:
-                    self._dispatch_appliance_frame(
+                    if self._dispatch_appliance_frame(
                         self._security.aes_decrypt(cryptographic),
-                    )
+                    ):
+                        dispatched = True
+                    else:
+                        rejected = True
                 else:
                     _LOGGER.warning(
                         "[%s] Illegal payload, "
@@ -2343,6 +2428,8 @@ class MideaDevice:
                     payload_len,
                     len(message),
                 )
+        if rejected and not dispatched:
+            return MessageResult.PADDING
         return MessageResult.SUCCESS
 
     def build_query(self) -> list:
@@ -2431,6 +2518,9 @@ class MideaDevice:
         exhausted. The base class has none.
         """
         return []
+
+    def _on_lan_connected(self) -> None:
+        """Reset writerless fallback state when a LAN stream is installed."""
 
     def reset_init_query(self) -> None:
         """Re-arm the one-time init queries after the socket is closed.
@@ -2619,7 +2709,12 @@ class MideaDevice:
             return
         if self._refresh_task is not None and not self._refresh_task.done():
             return
-        self._refresh_task = expected_loop.create_task(self._queued_refresh())
+        refresh_coro = self._queued_refresh()
+        try:
+            self._refresh_task = expected_loop.create_task(refresh_coro)
+        except BaseException:
+            refresh_coro.close()
+            raise
 
     async def _queued_refresh(self, session: LegacySession | None = None) -> None:
         """Run a queued refresh, logging transport errors instead of raising.
@@ -2696,21 +2791,23 @@ class MideaDevice:
         self._appliance_query = True
         # Re-arm one-time init queries (e.g. AC B5 capability probes) so a
         # reconnected device re-probes instead of reusing stale results.
-        self.reset_init_query()
-        self._buffer = b""
-        if writer is not None:
-            # close() releases the transport synchronously on the next loop
-            # iteration; wait_closed() is not needed for the fd to be freed, and
-            # avoiding it keeps this method callable off a cancellation path.
-            with contextlib.suppress(OSError):
-                writer.close()
-            _LOGGER.debug("[%s] Socket closed", self._device_id)
+        try:
+            self.reset_init_query()
+        finally:
+            self._buffer = b""
+            if writer is not None:
+                # close() releases the transport synchronously on the next loop
+                # iteration; wait_closed() is not needed for the fd to be freed,
+                # and avoiding it keeps this method callable off cancellation.
+                with contextlib.suppress(OSError):
+                    writer.close()
+                _LOGGER.debug("[%s] Socket closed", self._device_id)
+        if writer is not None and self._is_run and self._available:
             # Publish the loss so a stale connection cannot leave the device
             # looking available. Guard on _available so one failed reconnect
             # cycle does not emit duplicate unavailable notifications; _is_run
             # keeps an explicit close() (which clears it first) silent.
-            if self._is_run and self._available:
-                self.set_available(False)
+            self.set_available(False)
 
     def set_ip_address(self, ip_address: str) -> None:
         """Set IP address."""

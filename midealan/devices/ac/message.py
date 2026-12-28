@@ -2,8 +2,9 @@
 
 import logging
 from collections.abc import Callable, Mapping
-from enum import IntEnum
+from enum import IntEnum, StrEnum
 from types import MappingProxyType
+from typing import Any
 
 from midealan.const import MAX_BYTE_VALUE, MAX_DOUBLE_BYTE_VALUE, DeviceType
 from midealan.crc8 import calculate
@@ -30,6 +31,15 @@ _LOGGER = logging.getLogger(__name__)
 CapabilityValue = bool | int | list[str] | dict[str, dict[str, float] | bool]
 
 BB_AC_MODES = [0, 3, 1, 2, 4, 5]
+
+
+class BBControlLayout(StrEnum):
+    """Full-state BB 0x20 payload layout selected per verified model."""
+
+    LEGACY_37 = "legacy_37"
+    AC_23096633_V1 = "ac_23096633_v1"
+
+
 BB_MIN_BODY_LENGTH = 21
 BB_FRESH_AIR_SWITCH_INDEX = 45
 BB_FRESH_AIR_INTAKE_STATUS_MASK = 0x01
@@ -41,6 +51,13 @@ BB_STANDARD_FRESH_AIR_SPEED_INDEX = 16
 BB_STANDARD_FRESH_AIR_OFF = 0
 BB_STANDARD_FRESH_AIR_ON = 1
 BB_STANDARD_FRESH_AIR_DEFAULT_SPEED = 1
+# 23096633 Lua: full 0x20 control initializes bodyBytes[0..89] (90 bytes),
+# defaults ptc_mode=1 (byte 81 bit 6), and guards byte 45 bit 6
+# (new_wind_model_timer_effect) to explicit control only.
+# https://github.com/wuwentao/midea-lua/blob/df4ef51ed11b55ed5effd61d94a33856d3ab4c43/lua/0xAC/T_0000_AC_23096633_2025082101.lua
+BB_FRESH_AIR_CONTROL_BODY_LENGTH = 90
+BB_PTC_MODE_INDEX = 81
+BB_DEFAULT_PTC_MODE_BYTE = 0x40
 BB_COMPRESSOR_TARGET_FREQUENCY_INDEX = 10
 BB_COMPRESSOR_FREQUENCY_INDEX = 11
 BB_BASIC_FAN_SPEED_INDEX = 7
@@ -251,6 +268,9 @@ BB_FRESH_AIR_EXHAUST_SWITCH_MASK = 0x08
 BB_FRESH_AIR_INTAKE_CONTROL_SPEED_INDEX = 55
 BB_FRESH_AIR_EXHAUST_CONTROL_SPEED_INDEX = 56
 BB_FRESH_AIR_SPEED_FLAG = 0x80
+# 23096633 Lua gC002OnOffConfigTemp["ptc_enable"] = {2, 0, 3, 0}.
+BB_PTC_CONTROL_OFFSET = 2
+BB_PTC_CONTROL_MASK = 0x01
 
 # Model 22013279 reports temperatures in this new-protocol tag because its
 # standard C0 temperature fields are stale.
@@ -1287,6 +1307,50 @@ class MessageSubProtocolSet(MessageSubProtocol):
         self.fresh_air_mode = BB_STANDARD_FRESH_AIR_ON
         self.fresh_air_fan_speed = BB_STANDARD_FRESH_AIR_DEFAULT_SPEED
         self.standard_fresh_air_control = False
+        self.standard_fresh_air_inherit_speed = False
+        self.control_layout: BBControlLayout = BBControlLayout.LEGACY_37
+        self.bb_fresh_air_known = True
+        self.bb_fresh_air_power = False
+        self.bb_fresh_air_fan_speed = 0
+        self.bb_fresh_air_exhaust_power = False
+        self.bb_fresh_air_exhaust_speed = 0
+        self.bb_ptc_single_control = False
+        self.aux_heating_explicit = False
+        self.auto_fan_if_leaving_dry = False
+        self.aux_heat_sync_updates: dict[str, Any] | None = None
+        self.aux_heat_force_heat = False
+        self.explicit_fields: set[str] = set()
+        self.factory_snapshot: dict[str, bool | int] | None = None
+
+    @property
+    def bb_fresh_air(self) -> bool:
+        """Whether the 90-byte 23096633 BB fresh-air layout is selected."""
+        return self.control_layout == BBControlLayout.AC_23096633_V1
+
+    @bb_fresh_air.setter
+    def bb_fresh_air(self, enabled: bool) -> None:
+        self.control_layout = (
+            BBControlLayout.AC_23096633_V1 if enabled else BBControlLayout.LEGACY_37
+        )
+
+    def _encode_ac_23096633_fresh_air(self, body: bytearray) -> None:
+        """Extend body to the verified 90-byte 23096633 0x20 fresh-air layout."""
+        body.extend(bytearray(BB_FRESH_AIR_CONTROL_BODY_LENGTH - len(body)))
+        fresh_air_flags = 0
+        if self.bb_fresh_air_power:
+            fresh_air_flags |= BB_FRESH_AIR_INTAKE_STATUS_MASK
+        if self.bb_fresh_air_exhaust_power:
+            fresh_air_flags |= BB_FRESH_AIR_EXHAUST_STATUS_MASK
+        body[BB_FRESH_AIR_SWITCH_INDEX] = fresh_air_flags
+        body[BB_FRESH_AIR_INTAKE_SPEED_INDEX] = max(
+            0,
+            min(int(self.bb_fresh_air_fan_speed), MAX_BYTE_VALUE),
+        )
+        body[BB_FRESH_AIR_EXHAUST_SPEED_INDEX] = max(
+            0,
+            min(int(self.bb_fresh_air_exhaust_speed), MAX_BYTE_VALUE),
+        )
+        body[BB_PTC_MODE_INDEX] = BB_DEFAULT_PTC_MODE_BYTE
 
     @property
     def _subprotocol_body(self) -> bytearray:
@@ -1369,6 +1433,11 @@ class MessageSubProtocolSet(MessageSubProtocol):
             body[BB_AIRFLOW_DIRECTION_INDEX] = (
                 horizontal << BB_AIRFLOW_HORIZONTAL_SHIFT | vertical
             )
+        if (
+            self.control_layout == BBControlLayout.AC_23096633_V1
+            and self.bb_fresh_air_known
+        ):
+            self._encode_ac_23096633_fresh_air(body)
         return body
 
 
@@ -1424,12 +1493,14 @@ class SubProtocolFreshAirSet(_SubProtocolSingleControlSet):
         speed: int,
         *,
         exhaust: bool = False,
+        inherit_speed: bool = False,
     ) -> None:
         """Initialize a fresh-air intake or exhaust command."""
         super().__init__(protocol_version)
         self.power = power
         self.speed = max(1, min(speed, 100))
         self.exhaust = exhaust
+        self.inherit_speed = inherit_speed
 
     @property
     def _subprotocol_body(self) -> bytearray:
@@ -1450,6 +1521,24 @@ class SubProtocolFreshAirSet(_SubProtocolSingleControlSet):
         body[BB_SINGLE_CONTROL_CURSOR + 7] = switch_mask if self.power else 0
         body[BB_SINGLE_CONTROL_CURSOR + speed_index] = (
             BB_FRESH_AIR_SPEED_FLAG | self.speed
+        )
+        return self._with_checksum(body)
+
+
+class SubProtocolAuxHeatingSet(_SubProtocolSingleControlSet):
+    """AC BB C0/02 single-control auxiliary heating (PTC) command."""
+
+    def __init__(self, protocol_version: int, enabled: bool) -> None:
+        """Initialize an auxiliary heating command."""
+        super().__init__(protocol_version)
+        self.enabled = enabled
+
+    @property
+    def _subprotocol_body(self) -> bytearray:
+        body = self._control_body()
+        body[BB_SINGLE_CONTROL_CURSOR + BB_PTC_CONTROL_OFFSET] = BB_PTC_CONTROL_MASK
+        body[BB_SINGLE_CONTROL_CURSOR + BB_PTC_CONTROL_OFFSET + 1] = (
+            BB_PTC_CONTROL_MASK if self.enabled else 0
         )
         return self._with_checksum(body)
 
@@ -2940,7 +3029,11 @@ class SubProtocolBody(MessageBody):
             )
             # These offsets are known for the verified BB fresh-air model; the
             # device layer gates public attributes and controls to that model.
-            if subprotocol_body_len > BB_FRESH_AIR_EXHAUST_SPEED_INDEX:
+            # MessageResponse strips only the outer frame checksum, leaving both
+            # the inner BB CRC8 and checksum bytes in subprotocol_body. Require
+            # two trailing bytes beyond index 47 so a short frame never exposes
+            # its CRC as exhaust speed.
+            if subprotocol_body_len > BB_FRESH_AIR_EXHAUST_SPEED_INDEX + 2:
                 fresh_air_switches = subprotocol_body[BB_FRESH_AIR_SWITCH_INDEX]
                 self.bb_fresh_air_power = bool(
                     fresh_air_switches & BB_FRESH_AIR_INTAKE_STATUS_MASK,
