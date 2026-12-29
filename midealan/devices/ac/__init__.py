@@ -2791,7 +2791,7 @@ class MideaACDevice(MideaDevice):
                 elif requested_angle is not None:
                     angle = requested_angle
                 else:
-                    angle = prev_angle
+                    angle = None if prev_swing else prev_angle
                 committed_airflow_seqs[swing_attr] = self._bb_airflow_pending.record(
                     writer,
                     swing_attr,
@@ -3754,7 +3754,9 @@ class MideaACDevice(MideaDevice):
                 continue
             (swing, angle), deadline, _ = pending
             if now >= deadline or (
-                getattr(message, swing_attr, None) == swing
+                message.body_type == ListTypes.BB
+                and reported_angle is not None
+                and getattr(message, swing_attr, None) == swing
                 and (angle is None or reported_angle == angle)
             ):
                 self._bb_airflow_pending.pop(swing_attr)

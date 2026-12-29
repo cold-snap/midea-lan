@@ -6767,6 +6767,48 @@ class TestMideaACDevice:
             explicit_send.call_args_list[0].args[0].wind_lr_angle
         )
 
+        # Non-BB C0 report must not clear pending swing-only intent.
+        c0_dev = self._make_device("23096633", 1)
+        c0_dev._writer = Mock()
+        x11_on = bytearray(x11)
+        x11_on[7] = 0x8F
+        c0_body = bytearray([0xC0]) + bytearray(25)
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as c0_send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            c0_dev.process_message(self._response(x11_on))
+            c0_dev.set_swing(True, False)
+            c0_dev.process_message(self._response(c0_body))
+            c0_dev.set_attribute(DeviceAttributes.sleep_mode, True)
+        c0_fallback = c0_send.call_args_list[-1].args[0]
+        assert isinstance(c0_fallback, MessageSubProtocolSet)
+        assert c0_fallback.body[7] == 0x83
+
+        # Consecutive swing=True -> swing=False must not pin synthetic angle 0.
+        seq_dev = self._make_device("23096633", 1)
+        seq_dev._writer = Mock()
+        seq_dev._bb_fresh_air_pending.mark_known(seq_dev._writer)
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as seq_send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            seq_dev.set_swing(True, True)
+            seq_dev.set_swing(True, False)
+            seq_dev.process_message(self._response(x11))
+            seq_dev.set_attribute(DeviceAttributes.sleep_mode, True)
+        seq_fallback = seq_send.call_args_list[-1].args[0]
+        assert isinstance(seq_fallback, MessageSubProtocolSet)
+        assert seq_fallback.body[35] == 0x50
+
         # 3. Cloud failure on set_swing rolls back _bb_airflow_pending.
         cdev = self._make_device("23096633", 1)
         cdev.set_cloud_only(True)
