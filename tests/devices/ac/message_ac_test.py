@@ -53,6 +53,7 @@ from midealan.devices.ac.message import (
     SubProtocolAuxHeatingSet,
     SubProtocolBody,
     SubProtocolFreshAirSet,
+    SubProtocolIncrementalSet,
     SubProtocolQuery10,
     SubProtocolQuery11,
     SubProtocolQuery30,
@@ -4568,3 +4569,100 @@ class TestMessageACResponseA5:
         assert not hasattr(a5, "indoor_coil_temperature")
         assert not hasattr(a5, "outdoor_coil_temperature")
         assert not hasattr(a5, "discharge_pipe_temperature")
+
+    @pytest.mark.parametrize(
+        ("mode", "expected_byte"),
+        [
+            (0, 0x80),
+            (1, 0x82),
+            (2, 0x80),
+            (3, 0x81),
+            (4, 0x83),
+            (5, 0x84),
+            (99, 0x82),
+        ],
+    )
+    def test_subprotocol_incremental_set_mode_encoding(
+        self,
+        mode: int,
+        expected_byte: int,
+    ) -> None:
+        """Encode only mode byte and checksum on sparse BB C0/02 mode writes."""
+        msg = SubProtocolIncrementalSet(ProtocolVersion.V1, mode=mode)
+        body = msg._subprotocol_body
+        assert len(body) == 96
+        assert body[12:15] == bytes((ListTypes.C0, 0x02, 0x54))
+        assert body[23] == expected_byte
+        assert body[-1] == (-sum(body[12:-1])) & 0xFF
+        untouched = [body[i] for i in range(15, 95) if i != 23]
+        assert not any(untouched)
+
+    def test_subprotocol_incremental_set_fields_and_sizes(self) -> None:
+        """Verify gC002OnOffConfigTemp bit pairs, values, and payload lengths."""
+        msg = SubProtocolIncrementalSet(
+            ProtocolVersion.V1,
+            power=True,
+            boost_mode=True,
+            eco_mode=False,
+            dry=True,
+            swing_vertical=True,
+            swing_horizontal=False,
+            aux_heating=True,
+            prompt_tone=False,
+            target_temperature=21.5,
+            fan_speed=60,
+            wind_lr_angle=0x03,
+            wind_ud_angle=0x05,
+        )
+        body = msg._subprotocol_body
+        assert len(body) == 96
+        assert body[15] == 0xCB
+        assert body[16] == 0x4B
+        assert body[17] == 0x01
+        assert body[18] == 0x01
+        assert body[21] == 0x01
+        assert body[22] == 0x00
+        assert body[24] == 0xC9
+        assert body[25] == 0xBC
+        assert body[28] == 0x20
+        assert body[29] == 0x00
+        assert body[42] == 0xC0
+        assert body[46] == 0x35
+        assert body[-1] == (-sum(body[12:-1])) & 0xFF
+        changed = {15, 16, 17, 18, 21, 22, 24, 25, 28, 29, 42, 46}
+        assert not any(body[i] for i in range(15, 95) if i not in changed)
+
+        # Matches power=False leaving all other enable bits cleared.
+        off_body = SubProtocolIncrementalSet(
+            ProtocolVersion.V1,
+            power=False,
+        )._subprotocol_body
+        assert off_body[15] == 0x01
+        assert off_body[16] == 0x00
+        assert not any(off_body[17:95])
+
+        # Matches Lua gC002OnOffConfigTemp lengths for 0x42, 0x55, and 0x59 models.
+        for payload_len, body_len in ((0x42, 78), (0x55, 97), (0x59, 101)):
+            sized = SubProtocolIncrementalSet(
+                ProtocolVersion.V1,
+                power=True,
+                body_length=body_len,
+                payload_length_byte=payload_len,
+            )._subprotocol_body
+            assert len(sized) == body_len
+            assert sized[12:15] == bytes((ListTypes.C0, 0x02, payload_len))
+            assert sized[15:17] == b"\x01\x01"
+            assert sized[-1] == (-sum(sized[12:-1])) & 0xFF
+
+        # Matches SubProtocolAuxHeatingSet wire bytes when only aux_heating is set.
+        for enabled in (False, True):
+            assert (
+                SubProtocolIncrementalSet(
+                    ProtocolVersion.V1,
+                    aux_heating=enabled,
+                )._subprotocol_body
+                == SubProtocolAuxHeatingSet(
+                    ProtocolVersion.V1,
+                    enabled,
+                )._subprotocol_body
+            )

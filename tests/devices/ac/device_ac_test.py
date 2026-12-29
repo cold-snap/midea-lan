@@ -4,6 +4,7 @@ import asyncio
 import logging
 import threading
 from collections.abc import Callable, Coroutine
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import Mock, patch
@@ -54,6 +55,7 @@ from midealan.devices.ac.message import (
     StateSet,
     SubProtocolAuxHeatingSet,
     SubProtocolFreshAirSet,
+    SubProtocolIncrementalSet,
     SubProtocolQuery,
     SubProtocolQuery10,
     SubProtocolQuery11,
@@ -245,6 +247,20 @@ class TestMideaACDevice:
             subtype=subtype,
             customize="",
         )
+
+    @classmethod
+    def _make_bb_legacy_device(
+        cls,
+        model: str = "23096633",
+        subtype: int = 1,
+    ) -> MideaACDevice:
+        """Create a BB AC device with C0/02 incremental routing disabled."""
+        device = cls._make_device(model, subtype)
+        device._model_capabilities = replace(
+            device._model_capabilities,
+            has_bb_c002_incremental=False,
+        )
+        return device
 
     @staticmethod
     def _response(body: bytearray, message_type: int = 3) -> bytes:
@@ -2451,7 +2467,7 @@ class TestMideaACDevice:
 
     def test_bb_wired_follow_me_survives_a_target_temperature_write(self) -> None:
         """Keep follow_body_sense in the model's regular BB full-state writes."""
-        device = self._make_device("23096633", 1)
+        device = self._make_bb_legacy_device("23096633", 1)
         basic = bytearray(75)
         basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
         basic[10] = 0x40
@@ -2548,7 +2564,7 @@ class TestMideaACDevice:
         enabled: bool,
     ) -> None:
         """Do not echo an old value into a BB full write after a toggle."""
-        device = self._make_device("23096633", 1)
+        device = self._make_bb_legacy_device("23096633", 1)
         basic = bytearray(75)
         basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
         basic[10] = 0 if enabled else 0x40
@@ -2587,7 +2603,7 @@ class TestMideaACDevice:
         self,
     ) -> None:
         """Fall back to the reported state if the requested value never arrives."""
-        device = self._make_device("23096633", 1)
+        device = self._make_bb_legacy_device("23096633", 1)
         basic = bytearray(75)
         basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
         device.process_message(self._response(basic))
@@ -3003,7 +3019,7 @@ class TestMideaACDevice:
 
     def test_bb_aux_heat_mode_overrides_pending_and_survives_stale_report(self) -> None:
         """Explicit aux_heat_mode replaces PTC pending until confirmed or expired."""
-        device = self._make_device("23096633", 1)
+        device = self._make_bb_legacy_device("23096633", 1)
         device._writer = Mock()
         basic = bytearray(75)
         basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
@@ -3062,7 +3078,7 @@ class TestMideaACDevice:
         action: Callable[[MideaACDevice], None],
     ) -> None:
         """Preserve intake/exhaust state across every 23096633 0x20 full write."""
-        device = self._make_device("23096633", 1)
+        device = self._make_bb_legacy_device("23096633", 1)
         basic = bytearray(75)
         basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
         basic[6] = 0x01
@@ -3086,7 +3102,7 @@ class TestMideaACDevice:
 
     def test_bb_fresh_air_single_control_reuses_pending_speed(self) -> None:
         """Back-to-back queued speed/off/on commands keep the pending speed."""
-        device = self._make_device("23096633", 1)
+        device = self._make_bb_legacy_device("23096633", 1)
         device._writer = Mock()
         loop = Mock()
         device._stream_loop = loop
@@ -3144,7 +3160,7 @@ class TestMideaACDevice:
 
     def test_bb_aux_heat_mode_deferred_cache_sync(self) -> None:
         """Defer explicit aux_heat_mode cache sync until LAN write succeeds."""
-        device = self._make_device("23096633", 1)
+        device = self._make_bb_legacy_device("23096633", 1)
         writer = Mock()
         loop = Mock()
         device._writer = writer
@@ -3206,7 +3222,7 @@ class TestMideaACDevice:
 
     def test_bb_aux_heat_mode_links_survive_queued_temp_and_overrides(self) -> None:
         """Keep forced power/mode/dry/fan_speed across queued follow-up writes."""
-        device = self._make_device("23096633", 1)
+        device = self._make_bb_legacy_device("23096633", 1)
         writer = Mock()
         loop = Mock()
         device._writer = writer
@@ -3359,7 +3375,7 @@ class TestMideaACDevice:
 
     def test_bb_fresh_air_deferred_mode_commit_and_failure_safety(self) -> None:
         """Commit mode/power intent only after LAN send succeeds on 23096633."""
-        device = self._make_device("23096633", 1)
+        device = self._make_bb_legacy_device("23096633", 1)
         writer_a = Mock()
         loop = Mock()
         device._writer = writer_a
@@ -3498,7 +3514,7 @@ class TestMideaACDevice:
         expected_mode: int,
     ) -> None:
         """Forced heat from aux_heat_mode overrides an earlier pending cool mode."""
-        device = self._make_device("23096633", 1)
+        device = self._make_bb_legacy_device("23096633", 1)
         device._writer = Mock()
         basic = bytearray(75)
         basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
@@ -3526,7 +3542,7 @@ class TestMideaACDevice:
 
     def test_bb_fresh_air_exhaust_on_retires_older_intake_pending(self) -> None:
         """Confirmed exhaust-on status clears older intake intent, not newer."""
-        device = self._make_device("23096633", 1)
+        device = self._make_bb_legacy_device("23096633", 1)
         device._writer = Mock()
         basic = bytearray(75)
         basic[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
@@ -3561,7 +3577,7 @@ class TestMideaACDevice:
 
     def test_bb_fresh_air_pending_survives_stale_report_and_reconnect(self) -> None:
         """Preserve pending intake/exhaust state across stale replies and sockets."""
-        device = self._make_device("23096633", 1)
+        device = self._make_bb_legacy_device("23096633", 1)
         writer_a = Mock()
         writer_b = Mock()
         device._writer = writer_a
@@ -3854,7 +3870,7 @@ class TestMideaACDevice:
 
     def test_bb_confirmed_mode_survives_intervening_queued_temp(self) -> None:
         """A confirmed mode status must not let a queued temp revert off/cool."""
-        device = self._make_device("23096633", 1)
+        device = self._make_bb_legacy_device("23096633", 1)
         writer = Mock()
         loop = Mock()
         device._writer = writer
@@ -3914,7 +3930,7 @@ class TestMideaACDevice:
 
     def test_bb_reconnect_clears_pending_mode_state(self) -> None:
         """Reconnect clears pending mode so writer B status is never masked."""
-        device = self._make_device("23096633", 1)
+        device = self._make_bb_legacy_device("23096633", 1)
         writer_a = Mock()
         writer_b = Mock()
         device._writer = writer_a
@@ -3951,7 +3967,7 @@ class TestMideaACDevice:
 
     def test_bb_aux_heat_mode_off_inherits_dry_cleanup_links(self) -> None:
         """Queued aux_heat_mode=off after aux_heat from DRY clears dry and fan."""
-        device = self._make_device("23096633", 1)
+        device = self._make_bb_legacy_device("23096633", 1)
         writer = Mock()
         loop = Mock()
         device._writer = writer
@@ -3999,7 +4015,7 @@ class TestMideaACDevice:
 
     def test_bb_cloud_only_preserves_state_without_on_sent(self) -> None:
         """Real cloud-only coroutine sends preserve BB intent before readback."""
-        device = self._make_device("23096633", 1)
+        device = self._make_bb_legacy_device("23096633", 1)
         device.set_cloud_only(True)
         device._is_run = True
         sent_frames: list[bytes] = []
@@ -4063,7 +4079,7 @@ class TestMideaACDevice:
 
     def test_bb_explicit_power_and_factory_edits_survive_queued_writes(self) -> None:
         """Preserve explicit power toggles and direct factory edits on 23096633."""
-        device = self._make_device("23096633", 1)
+        device = self._make_bb_legacy_device("23096633", 1)
         writer = Mock()
         loop = Mock()
         device._writer = writer
@@ -4132,7 +4148,7 @@ class TestMideaACDevice:
 
     def test_bb_dry_cleanup_survives_confirmation_and_mode_change(self) -> None:
         """Keep dry=False/fan=102 across X11 confirms, off, and plain mode=4."""
-        device = self._make_device("23096633", 1)
+        device = self._make_bb_legacy_device("23096633", 1)
         writer = Mock()
         loop = Mock()
         device._writer = writer
@@ -4613,7 +4629,7 @@ class TestMideaACDevice:
         # dispatch, non-explicit fan_speed isn't reverted, factory edits/reuse
         # don't fabricate power=True, reconnect reverts unconfirmed heating, and
         # off-loop mode change refreshes temperature limits.
-        dev = self._make_device("23096633", 1)
+        dev = self._make_bb_legacy_device("23096633", 1)
         dev._writer = writer
         dev._stream_loop = loop
         loop.call_soon_threadsafe.reset_mock()
@@ -5132,7 +5148,7 @@ class TestMideaACDevice:
     def test_bb_r4_cross_path_airflow_and_reuse(self) -> None:
         """Cover R4 PTC supersede, explicit aux_heating, airflow, and reuse."""
         # Astra/Neon #1: C0/02 PTC off supersedes pending aux_heat_mode.
-        dev = self._make_device("23096633", 1)
+        dev = self._make_bb_legacy_device("23096633", 1)
         writer = Mock()
         loop = Mock()
         dev._writer = writer
@@ -5304,7 +5320,7 @@ class TestMideaACDevice:
             asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result(timeout=2)
 
         try:
-            dev = self._make_device("23096633", 1)
+            dev = self._make_bb_legacy_device("23096633", 1)
             dev.set_cloud_only(True)
             dev._is_run = True
             dev._loop = loop
@@ -5483,7 +5499,7 @@ class TestMideaACDevice:
         fallback_frames: list[bytes] = []
 
         async def run_on_loop_fallback() -> None:
-            dev = self._make_device("23096633", 1)
+            dev = self._make_bb_legacy_device("23096633", 1)
             dev._capabilities = {
                 "temperature": {
                     "cool": {"min": 17.0, "max": 30.0},
@@ -5528,7 +5544,7 @@ class TestMideaACDevice:
         # Astra P2 #6: subscriber exception during reply dispatch must not roll
         # back a cloud write that already reached the transport.
         async def run_subscriber_error() -> None:
-            dev = self._make_device("23096633", 1)
+            dev = self._make_bb_legacy_device("23096633", 1)
             dev.set_cloud_only(True)
             dev._is_run = True
             full = bytearray(75)
@@ -5955,7 +5971,7 @@ class TestMideaACDevice:
     def test_bb_r7_power_on_short_frame_replace_writer_and_cancel(self) -> None:
         """Cover R7 power-on reactivate, short cloud reply, replace, cancel."""
         # Astra P1 #1: HEAT -> OFF -> ON -> stale OFF/COOL X11 -> temp keeps HEAT.
-        dev = self._make_device("23096633", 1)
+        dev = self._make_bb_legacy_device("23096633", 1)
         writer = Mock()
         loop_mock = Mock()
         dev._writer = writer
@@ -5994,7 +6010,7 @@ class TestMideaACDevice:
         # Astra P2 #2: real decoder short frame b"\xaa\x01\x02" yields None and
         # does not mark cloud link live.
         async def run_real_short_cloud_reply() -> None:
-            cdev = self._make_device("23096633", 1)
+            cdev = self._make_bb_legacy_device("23096633", 1)
             cdev.set_cloud_only(True)
             cdev._is_run = True
 
@@ -6013,7 +6029,7 @@ class TestMideaACDevice:
         # Astra P2 #3 & P2 #5: replacing live writer A with B resets pending mode
         # and notifies subscribers of restored baseline attributes + limits.
         async def run_replace_writer_and_notify() -> None:
-            hdev = self._make_device("23096633", 1)
+            hdev = self._make_bb_legacy_device("23096633", 1)
             hdev._is_run = True
             hdev._writer = Mock()
             hdev._reader = Mock()
@@ -6066,7 +6082,7 @@ class TestMideaACDevice:
         # Astra P2 #4 & Neon R7 non-blocking: CancelledError rolls back cloud
         # heat, and a raising subscriber during rollback cannot mask cleanup.
         async def run_cancelled_cloud_send() -> None:
-            cdev = self._make_device("23096633", 1)
+            cdev = self._make_bb_legacy_device("23096633", 1)
             cdev.set_cloud_only(True)
             cdev._is_run = True
             cdev.process_message(self._response(off_cool))
@@ -6369,7 +6385,7 @@ class TestMideaACDevice:
         x30_reply = bytes(self._response(x30_body))
 
         async def run_partial_probe_recovery() -> None:
-            cdev = self._make_device("23096633", 1)
+            cdev = self._make_bb_legacy_device("23096633", 1)
             cdev.set_cloud_only(True)
             cdev._is_run = True
             cdev._appliance_query = False
@@ -6416,6 +6432,240 @@ class TestMideaACDevice:
             assert sent_subtypes.count(0x20) == 2
 
         asyncio.run(run_partial_probe_recovery())
+
+    def test_bb_c002_incremental_routing_and_unknown_x11(self) -> None:
+        """Route 23096633 controls via C0/02 even before X11 fresh-air arrives."""
+        device = self._make_device("23096633", 1)
+        device._writer = Mock()
+        assert device._model_capabilities.has_bb_c002_incremental is True
+        assert device._bb_fresh_air_pending.state_known is False
+        ud_angle = next(iter(device._wind_ud_angles.values()))
+        lr_angle = next(iter(device._wind_lr_angles.values()))
+
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            device.set_attribute(DeviceAttributes.power, True)
+            device.set_attribute(DeviceAttributes.mode, 4)
+            device.set_attribute(DeviceAttributes.mode, 0)
+            device.set_target_temperature(21.5, mode=None)
+            device.set_target_temperature(22.0, mode=2)
+            device.set_attribute(DeviceAttributes.fan_speed, 60)
+            device.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            device.set_attribute(DeviceAttributes.aux_heat_mode, "aux_only")
+            device.set_attribute(DeviceAttributes.aux_heat_mode, "off")
+            device.set_attribute(DeviceAttributes.boost_mode, True)
+            device.set_attribute(DeviceAttributes.boost_mode, False)
+            device.set_attribute(DeviceAttributes.eco_mode, True)
+            device.set_attribute(DeviceAttributes.eco_mode, False)
+            device.set_attribute(DeviceAttributes.swing_vertical, True)
+            device.set_attribute(DeviceAttributes.swing_horizontal, True)
+            device.set_swing(False, True)
+            device.set_attribute(DeviceAttributes.wind_ud_angle, ud_angle)
+            device.set_attribute(DeviceAttributes.wind_lr_angle, lr_angle)
+            device.set_attribute(DeviceAttributes.wind_ud_angle, "InvalidAngle")
+            device.set_attribute(DeviceAttributes.wind_lr_angle, "InvalidAngle")
+
+        cmds = [call.args[0] for call in send.call_args_list]
+        assert len(cmds) == 18
+        assert all(isinstance(cmd, SubProtocolIncrementalSet) for cmd in cmds)
+        # power=True, mode=4, mode=0 -> power=False
+        assert cmds[0]._subprotocol_body[15:17] == b"\x01\x01"
+        assert cmds[1].power is True
+        assert cmds[1].mode == 4
+        assert cmds[1].dry is False
+        assert cmds[2].power is False
+        assert cmds[2].mode is None
+        # target_temperature=21.5 without mode, then 22.0 with cool mode
+        assert cmds[3].power is None
+        assert cmds[3]._subprotocol_body[24] == 0xC9
+        assert cmds[4].power is True
+        assert cmds[4].mode == 2
+        assert cmds[4].dry is False
+        assert cmds[4]._subprotocol_body[24] == 0xCA
+        # Fan speed 60
+        assert cmds[5]._subprotocol_body[25] == 0xBC
+        # aux_heat_mode: aux_heat, aux_only, off
+        assert cmds[6].power is True
+        assert cmds[6].mode == 4
+        assert cmds[6].aux_heating is True
+        assert cmds[7].aux_heating is True
+        assert cmds[8].power is None
+        assert cmds[8].aux_heating is False
+        # boost_mode / eco_mode mutual exclusion
+        assert cmds[9].boost_mode is True
+        assert cmds[9].eco_mode is False
+        assert cmds[10].boost_mode is False
+        assert cmds[10].eco_mode is None
+        assert cmds[11].eco_mode is True
+        assert cmds[11].boost_mode is False
+        assert cmds[12].eco_mode is False
+        assert cmds[12].boost_mode is None
+        # swing and fixed direction
+        assert cmds[13].swing_vertical is True
+        assert cmds[14].swing_horizontal is True
+        assert cmds[15].swing_vertical is False
+        assert cmds[15].swing_horizontal is True
+        assert cmds[16].swing_vertical is False
+        assert cmds[16].wind_ud_angle is not None
+        assert cmds[17].swing_horizontal is False
+        assert cmds[17].wind_lr_angle is not None
+
+        # sleep_mode and direct factory calls still use the 0x20 fallback.
+        device._bb_fresh_air_pending.mark_known(device._writer)
+        with patch.object(
+            MideaDevice,
+            "_build_send",
+            side_effect=self._confirm_central_airflow_send,
+        ) as fallback_send:
+            device.set_attribute(DeviceAttributes.sleep_mode, True)
+            manual = device.make_subprotocol_message_set()
+            manual.target_temperature = 25.0
+            device.build_send(manual)
+        assert all(
+            isinstance(call.args[0], MessageSubProtocolSet)
+            for call in fallback_send.call_args_list
+        )
+
+    def test_bb_c002_dry_exit_auto_fan_and_aux_supersede(self) -> None:
+        """Resolve DRY->HEAT auto fan at dispatch and supersede PTC cleanly."""
+        dev = self._make_device("23096633", 1)
+        loop_mock = Mock()
+        dev._writer = Mock()
+        dev._stream_loop = loop_mock
+        full = bytearray(75)
+        full[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        full[6] = 0x01
+        full[11] = 0x01  # DRY
+        full[51] = 0x41
+        full[52] = 60
+        dev.process_message(self._response(full))
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            dev.set_attribute(DeviceAttributes.mode, 4)
+            dev.set_attribute(DeviceAttributes.mode, 2)
+            for cb, *args in [
+                call.args for call in loop_mock.call_soon_threadsafe.call_args_list
+            ]:
+                cb(*args)
+            first, second = (call.args[0] for call in send.call_args_list)
+            assert first.fan_speed == 102
+            assert second.fan_speed is None
+
+            # aux_heat_mode via C0/02 then aux_heating=False via single-control
+            # clears both trackers when X11 confirms PTC off.
+            loop_mock.call_soon_threadsafe.reset_mock()
+            dev.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            dev.set_attribute(DeviceAttributes.aux_heating, False)
+            for cb, *args in [
+                call.args for call in loop_mock.call_soon_threadsafe.call_args_list
+            ]:
+                cb(*args)
+            full[7] = 0x80  # PTC off
+            full[11] = 0x03  # HEAT
+            dev.process_message(self._response(full))
+            assert dev.attributes[DeviceAttributes.aux_heating] is False
+            assert dev.attributes[DeviceAttributes.aux_heat_mode] == "off"
+            assert not dev._bb_aux_heating_pending.entries
+            assert DeviceAttributes.aux_heating not in dev._pending_mode_state
+            assert DeviceAttributes.aux_heat_mode not in dev._pending_mode_state
+
+    def test_bb_c002_power_on_keeps_heat_and_cloud_rollback_restores_limits(
+        self,
+    ) -> None:
+        """Preserve pending HEAT across OFF->ON and restore limits on error."""
+        dev = self._make_device("23096633", 1)
+        dev.set_cloud_only(True)
+        dev._is_run = True
+        dev._capabilities = {
+            "temperature": {
+                "cool": {"min": 17.0, "max": 30.0},
+                "heat": {"min": 16.0, "max": 28.0},
+            },
+        }
+        off_cool = bytearray(75)
+        off_cool[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        off_cool[6] = 0x00
+        off_cool[7] = 0x80
+        off_cool[11] = 0x00  # cool
+        off_cool[51] = 0x41
+        off_cool[52] = 60
+
+        async def run_cloud_cases() -> None:
+            dev.process_message(self._response(off_cool))
+            assert dev.attributes[DeviceAttributes.min_temperature] == 17.0
+            updates: list[dict[str, object]] = []
+            dev.register_update(updates.append)
+
+            # 1. Synchronous cloud factory error publishes no false heat state.
+            def sync_fail(_data: bytes) -> Coroutine[object, object, bytes | None]:
+                raise OSError("sync boom")
+
+            dev.set_cloud_send_factory(sync_fail)
+            with (
+                patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+                pytest.raises(OSError, match="sync boom"),
+            ):
+                dev.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            assert not any(
+                u.get("power") is True
+                or u.get("mode") == 4
+                or u.get("aux_heating") is True
+                for u in updates
+            )
+            assert dev.attributes[DeviceAttributes.power] is False
+            assert dev.attributes[DeviceAttributes.mode] == 2
+            assert dev.attributes[DeviceAttributes.aux_heating] is False
+            assert dev.attributes[DeviceAttributes.min_temperature] == 17.0
+            assert not dev._bb_aux_heating_pending.entries
+            assert not dev._pending_mode_state
+
+            # 2. Async cloud failure rolls back mode, aux tracker, and limits.
+            async def async_fail(_data: bytes) -> bytes | None:
+                raise SocketException("async boom")
+
+            dev.set_cloud_send_factory(async_fail)
+            with patch("midealan.devices.ac.time.monotonic", return_value=100.0):
+                dev.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+            assert dev.attributes[DeviceAttributes.power] is False
+            assert dev.attributes[DeviceAttributes.mode] == 2
+            assert dev.attributes[DeviceAttributes.aux_heating] is False
+            assert dev.attributes[DeviceAttributes.aux_heat_mode] == "off"
+            assert dev.attributes[DeviceAttributes.min_temperature] == 17.0
+            assert updates[-1][DeviceAttributes.min_temperature.value] == 17.0
+            assert not dev._bb_aux_heating_pending.entries
+            assert not dev._pending_mode_state
+
+            # 3. HEAT -> OFF -> ON survives stale OFF/COOL X11 report.
+            async def ok_cloud(_data: bytes) -> bytes | None:
+                return None
+
+            dev.set_cloud_send_factory(ok_cloud)
+            with patch("midealan.devices.ac.time.monotonic", return_value=100.0):
+                dev.set_attribute(DeviceAttributes.mode, 4)
+                await asyncio.sleep(0)
+                dev.set_attribute(DeviceAttributes.power, False)
+                await asyncio.sleep(0)
+                dev.set_attribute(DeviceAttributes.power, True)
+                await asyncio.sleep(0)
+                dev.process_message(self._response(off_cool))
+            assert dev.attributes[DeviceAttributes.power] is True
+            assert dev.attributes[DeviceAttributes.mode] == 4
+
+        asyncio.run(run_cloud_cases())
 
     def test_bb_model_layout_registry_invariants(self) -> None:
         """Every BB fresh-air model must declare the matching control layout."""

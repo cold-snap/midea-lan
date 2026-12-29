@@ -263,6 +263,29 @@ BB_SINGLE_CONTROL_HEADER = bytes((ListTypes.C0, 0x02, 0x54))
 BB_SINGLE_CONTROL_CURSOR = BB_SINGLE_CONTROL_HEADER_START + len(
     BB_SINGLE_CONTROL_HEADER,
 )
+BB_SINGLE_CONTROL_PAYLOAD_LENGTH = 0x54
+BB_POWER_CONTROL_OFFSET = 0
+BB_POWER_CONTROL_MASK = 0x01
+BB_BOOST_CONTROL_OFFSET = 0
+BB_BOOST_CONTROL_MASK = 0x02
+BB_DRY_CONTROL_OFFSET = 0
+BB_DRY_CONTROL_MASK = 0x08
+BB_SWING_UD_CONTROL_OFFSET = 0
+BB_SWING_UD_CONTROL_MASK = 0x40
+BB_SWING_LR_CONTROL_OFFSET = 0
+BB_SWING_LR_CONTROL_MASK = 0x80
+BB_ECO_CONTROL_OFFSET = 6
+BB_ECO_CONTROL_MASK = 0x01
+BB_BUZZER_CONTROL_OFFSET = 13
+BB_BUZZER_CONTROL_MASK = 0x20
+BB_MODE_CONTROL_OFFSET = 8
+BB_TEMPERATURE_CONTROL_OFFSET = 9
+BB_FAN_SPEED_CONTROL_OFFSET = 10
+BB_VALUE_ENABLE_FLAG = 0x80
+BB_WIND_DIRECTION_ENABLE_OFFSET = 27
+BB_WIND_UD_DIR_ENABLE_MASK = 0x40
+BB_WIND_LR_DIR_ENABLE_MASK = 0x80
+BB_WIND_DIRECTION_VALUE_OFFSET = 31
 BB_FRESH_AIR_INTAKE_SWITCH_MASK = 0x04
 BB_FRESH_AIR_EXHAUST_SWITCH_MASK = 0x08
 BB_FRESH_AIR_INTAKE_CONTROL_SPEED_INDEX = 55
@@ -1444,18 +1467,26 @@ class MessageSubProtocolSet(MessageSubProtocol):
 class _SubProtocolSingleControlSet(MessageSubProtocol):
     """AC BB C0/02 single-control command."""
 
-    def __init__(self, protocol_version: int) -> None:
+    def __init__(
+        self,
+        protocol_version: int,
+        *,
+        body_length: int = BB_SINGLE_CONTROL_BODY_LENGTH,
+        payload_length_byte: int = BB_SINGLE_CONTROL_PAYLOAD_LENGTH,
+    ) -> None:
         super().__init__(
             protocol_version=protocol_version,
             message_type=MessageType.set,
             subprotocol_query_type=ListTypes.C0,
         )
+        self.body_length = body_length
+        self.payload_length_byte = payload_length_byte
 
     def _control_body(self) -> bytearray:
-        body = bytearray(BB_SINGLE_CONTROL_BODY_LENGTH)
+        body = bytearray(self.body_length)
         body[:BB_SINGLE_CONTROL_HEADER_START] = BB_SINGLE_CONTROL_PREFIX
-        body[BB_SINGLE_CONTROL_HEADER_START:BB_SINGLE_CONTROL_CURSOR] = (
-            BB_SINGLE_CONTROL_HEADER
+        body[BB_SINGLE_CONTROL_HEADER_START:BB_SINGLE_CONTROL_CURSOR] = bytes(
+            (ListTypes.C0, 0x02, self.payload_length_byte),
         )
         return body
 
@@ -1540,6 +1571,112 @@ class SubProtocolAuxHeatingSet(_SubProtocolSingleControlSet):
         body[BB_SINGLE_CONTROL_CURSOR + BB_PTC_CONTROL_OFFSET + 1] = (
             BB_PTC_CONTROL_MASK if self.enabled else 0
         )
+        return self._with_checksum(body)
+
+
+def _set_c002_bool(
+    body: bytearray,
+    offset: int,
+    mask: int,
+    value: bool | None,
+) -> None:
+    """Set one gC002OnOffConfigTemp enable/value bit pair when value is given."""
+    if value is None:
+        return
+    body[BB_SINGLE_CONTROL_CURSOR + offset] |= mask
+    if value:
+        body[BB_SINGLE_CONTROL_CURSOR + offset + 1] |= mask
+
+
+class SubProtocolIncrementalSet(_SubProtocolSingleControlSet):
+    """AC BB C0/02 incremental command that touches only explicit fields."""
+
+    def __init__(
+        self,
+        protocol_version: int,
+        *,
+        power: bool | None = None,
+        mode: int | None = None,
+        target_temperature: float | None = None,
+        fan_speed: int | None = None,
+        dry: bool | None = None,
+        aux_heating: bool | None = None,
+        boost_mode: bool | None = None,
+        eco_mode: bool | None = None,
+        swing_vertical: bool | None = None,
+        swing_horizontal: bool | None = None,
+        wind_ud_angle: int | None = None,
+        wind_lr_angle: int | None = None,
+        prompt_tone: bool | None = None,
+        auto_fan_if_leaving_dry: bool = False,
+        body_length: int = BB_SINGLE_CONTROL_BODY_LENGTH,
+        payload_length_byte: int = BB_SINGLE_CONTROL_PAYLOAD_LENGTH,
+    ) -> None:
+        """Initialize a sparse BB C0/02 control command."""
+        super().__init__(
+            protocol_version,
+            body_length=body_length,
+            payload_length_byte=payload_length_byte,
+        )
+        self.power = power
+        self.mode = mode
+        self.target_temperature = target_temperature
+        self.fan_speed = fan_speed
+        self.dry = dry
+        self.aux_heating = aux_heating
+        self.boost_mode = boost_mode
+        self.eco_mode = eco_mode
+        self.swing_vertical = swing_vertical
+        self.swing_horizontal = swing_horizontal
+        self.wind_ud_angle = wind_ud_angle
+        self.wind_lr_angle = wind_lr_angle
+        self.prompt_tone = prompt_tone
+        self.auto_fan_if_leaving_dry = auto_fan_if_leaving_dry
+
+    @property
+    def _subprotocol_body(self) -> bytearray:
+        body = self._control_body()
+        cursor = BB_SINGLE_CONTROL_CURSOR
+        for offset, mask, flag in (
+            (BB_POWER_CONTROL_OFFSET, BB_POWER_CONTROL_MASK, self.power),
+            (BB_BOOST_CONTROL_OFFSET, BB_BOOST_CONTROL_MASK, self.boost_mode),
+            (BB_DRY_CONTROL_OFFSET, BB_DRY_CONTROL_MASK, self.dry),
+            (BB_SWING_UD_CONTROL_OFFSET, BB_SWING_UD_CONTROL_MASK, self.swing_vertical),
+            (
+                BB_SWING_LR_CONTROL_OFFSET,
+                BB_SWING_LR_CONTROL_MASK,
+                self.swing_horizontal,
+            ),
+            (BB_PTC_CONTROL_OFFSET, BB_PTC_CONTROL_MASK, self.aux_heating),
+            (BB_ECO_CONTROL_OFFSET, BB_ECO_CONTROL_MASK, self.eco_mode),
+            (BB_BUZZER_CONTROL_OFFSET, BB_BUZZER_CONTROL_MASK, self.prompt_tone),
+        ):
+            _set_c002_bool(body, offset, mask, flag)
+        if self.mode is not None:
+            try:
+                wire_mode = 0 if self.mode == 0 else BB_AC_MODES[self.mode] - 1
+            except IndexError:
+                wire_mode = 2  # Auto fallback, matching MessageSubProtocolSet.
+            body[cursor + BB_MODE_CONTROL_OFFSET] = BB_VALUE_ENABLE_FLAG | wire_mode
+        if self.target_temperature is not None:
+            raw_temp = round(self.target_temperature * 2) + 30
+            body[cursor + BB_TEMPERATURE_CONTROL_OFFSET] = BB_VALUE_ENABLE_FLAG | (
+                max(0, min(raw_temp, 0x7F))
+            )
+        if self.fan_speed is not None:
+            body[cursor + BB_FAN_SPEED_CONTROL_OFFSET] = BB_VALUE_ENABLE_FLAG | (
+                max(0, min(int(self.fan_speed), 0x7F))
+            )
+        if self.wind_lr_angle is not None:
+            body[cursor + BB_WIND_DIRECTION_ENABLE_OFFSET] |= BB_WIND_LR_DIR_ENABLE_MASK
+            body[cursor + BB_WIND_DIRECTION_VALUE_OFFSET] |= (
+                self.wind_lr_angle & BB_AIRFLOW_DIRECTION_NIBBLE_MASK
+            ) << BB_AIRFLOW_HORIZONTAL_SHIFT
+        if self.wind_ud_angle is not None:
+            body[cursor + BB_WIND_DIRECTION_ENABLE_OFFSET] |= BB_WIND_UD_DIR_ENABLE_MASK
+            body[cursor + BB_WIND_DIRECTION_VALUE_OFFSET] |= (
+                self.wind_ud_angle & BB_AIRFLOW_DIRECTION_NIBBLE_MASK
+            )
         return self._with_checksum(body)
 
 

@@ -65,6 +65,7 @@ from .message import (
     StateSet,
     SubProtocolAuxHeatingSet,
     SubProtocolFreshAirSet,
+    SubProtocolIncrementalSet,
     SubProtocolQuery,
     SubProtocolQuery10,
     SubProtocolQuery11,
@@ -417,6 +418,7 @@ class ACModelCapabilities:
     has_bb_airflow: bool = False
     has_standard_bb_fresh_air: bool = False
     has_bb_ptc_single_control: bool = False
+    has_bb_c002_incremental: bool = False
 
 
 # These confirmed model/SN8 identifiers use the dedicated 0x41/0x61
@@ -510,6 +512,7 @@ AC_MODEL_CAPABILITIES = {
         has_bb_fresh_air=True,
         has_bb_wired_follow_me=True,
         has_bb_ptc_single_control=True,
+        has_bb_c002_incremental=True,
     ),
     # COLMO air conditioner (see supports_air_records). Add further verified
     # model/subtype rows here to extend air-record support.
@@ -1348,6 +1351,7 @@ class MideaACDevice(MideaDevice):
             or caps.has_standard_bb_fresh_air
             or caps.has_bb_fresh_air
             or caps.has_bb_ptc_single_control
+            or caps.has_bb_c002_incremental
         )
 
     def _reset_bb_pending_state(self) -> None:
@@ -2466,7 +2470,8 @@ class MideaACDevice(MideaDevice):
             cmd,
             SubProtocolWiredFollowMeSet
             | SubProtocolFreshAirSet
-            | SubProtocolAuxHeatingSet,
+            | SubProtocolAuxHeatingSet
+            | SubProtocolIncrementalSet,
         )
         if not is_bb_full_state and not is_bb_single:
             super().build_send(cmd, query, on_sent)
@@ -2475,7 +2480,8 @@ class MideaACDevice(MideaDevice):
         bb_cmd = copy.copy(
             cast(
                 "MessageSubProtocolSet | SubProtocolWiredFollowMeSet"
-                " | SubProtocolFreshAirSet | SubProtocolAuxHeatingSet",
+                " | SubProtocolFreshAirSet | SubProtocolAuxHeatingSet"
+                " | SubProtocolIncrementalSet",
                 cmd,
             ),
         )
@@ -2583,6 +2589,7 @@ class MideaACDevice(MideaDevice):
             | SubProtocolWiredFollowMeSet
             | SubProtocolFreshAirSet
             | SubProtocolAuxHeatingSet
+            | SubProtocolIncrementalSet
         ),
         query: bool,
         on_sent: Callable[[], None] | None,
@@ -2613,6 +2620,7 @@ class MideaACDevice(MideaDevice):
             | SubProtocolWiredFollowMeSet
             | SubProtocolFreshAirSet
             | SubProtocolAuxHeatingSet
+            | SubProtocolIncrementalSet
         ),
         query: bool,
         on_sent: Callable[[], None] | None,
@@ -2727,6 +2735,7 @@ class MideaACDevice(MideaDevice):
             SubProtocolWiredFollowMeSet
             | SubProtocolFreshAirSet
             | SubProtocolAuxHeatingSet
+            | SubProtocolIncrementalSet
         ),
         committed_seq: int | None,
     ) -> None:
@@ -2738,6 +2747,96 @@ class MideaACDevice(MideaDevice):
         else:
             self._bb_aux_heating_pending.rollback_seq("ptc", committed_seq)
 
+    def _commit_bb_incremental_state(
+        self,
+        send_cmd: SubProtocolIncrementalSet,
+        writer: "StreamWriter | None",
+        now: float,
+        committed_fields: list[tuple[DeviceAttributes, int]],
+        pending_updates: list[tuple[dict[str, Any], str]],
+    ) -> int | None:
+        """Commit explicit BB C0/02 incremental fields into pending history."""
+        committed_aux_seq: int | None = None
+        for attr in (
+            DeviceAttributes.power,
+            DeviceAttributes.mode,
+            DeviceAttributes.dry,
+            DeviceAttributes.fan_speed,
+        ):
+            val = getattr(send_cmd, attr.value)
+            if val is not None:
+                committed_fields.append(
+                    (attr, self._record_bb_field(attr, val, now)),
+                )
+        if send_cmd.power is not None or send_cmd.mode is not None:
+            self._recompute_bb_mode_pending()
+        if send_cmd.mode is not None:
+            limit_updates = self._refresh_temperature_limits()
+            if limit_updates:
+                pending_updates.append((limit_updates, "BB temperature limits"))
+        if send_cmd.aux_heating is not None:
+            committed_aux_seq = self._bb_aux_heating_pending.record(
+                writer,
+                "ptc",
+                send_cmd.aux_heating,
+                BB_AUX_HEATING_WRITE_GRACE_PERIOD,
+                now,
+            )
+            aux_mode = (
+                AUX_HEAT_MODE_AUX_HEAT if send_cmd.aux_heating else AUX_HEAT_MODE_OFF
+            )
+            for attr, new_val in (
+                (DeviceAttributes.aux_heating, send_cmd.aux_heating),
+                (DeviceAttributes.aux_heat_mode, aux_mode),
+            ):
+                committed_fields.append(
+                    (attr, self._record_bb_field(attr, new_val, now)),
+                )
+            aux_updates: dict[str, Any] = {
+                DeviceAttributes.aux_heating.value: send_cmd.aux_heating,
+                DeviceAttributes.aux_heat_mode.value: aux_mode,
+            }
+            if send_cmd.power is not None:
+                aux_updates[DeviceAttributes.power.value] = send_cmd.power
+            if send_cmd.mode is not None:
+                aux_updates[DeviceAttributes.mode.value] = send_cmd.mode
+            if send_cmd.dry is not None:
+                aux_updates[DeviceAttributes.dry.value] = send_cmd.dry
+            if send_cmd.fan_speed is not None:
+                aux_updates[DeviceAttributes.fan_speed.value] = send_cmd.fan_speed
+            pending_updates.append((aux_updates, "deferred BB aux-heat state"))
+        return committed_aux_seq
+
+    def _resolve_bb_single_control_fields(
+        self,
+        send_cmd: (
+            SubProtocolWiredFollowMeSet
+            | SubProtocolFreshAirSet
+            | SubProtocolAuxHeatingSet
+            | SubProtocolIncrementalSet
+        ),
+        writer: "StreamWriter | None",
+    ) -> None:
+        """Resolve deferred speed or DRY-exit fan defaults under lock."""
+        if (
+            isinstance(send_cmd, SubProtocolIncrementalSet)
+            and send_cmd.auto_fan_if_leaving_dry
+            and send_cmd.fan_speed is None
+            and send_cmd.mode is not None
+            and send_cmd.mode != DRY_MODE
+            and int(
+                self._bb_effective_attr(DeviceAttributes.mode, time.monotonic()),
+            )
+            == DRY_MODE
+        ):
+            send_cmd.fan_speed = 102
+        if (
+            (writer is not None or self._allows_cloud_pending)
+            and isinstance(send_cmd, SubProtocolFreshAirSet)
+            and send_cmd.inherit_speed
+        ):
+            self._resolve_bb_fresh_air_inherited_speed(send_cmd, writer)
+
     def _send_bb_single_control(
         self,
         writer: "StreamWriter | None",
@@ -2745,6 +2844,7 @@ class MideaACDevice(MideaDevice):
             SubProtocolWiredFollowMeSet
             | SubProtocolFreshAirSet
             | SubProtocolAuxHeatingSet
+            | SubProtocolIncrementalSet
         ),
         query: bool,
         on_sent: Callable[[], None] | None,
@@ -2785,6 +2885,14 @@ class MideaACDevice(MideaDevice):
                             writer,
                             now,
                         )
+                    elif isinstance(send_cmd, SubProtocolIncrementalSet):
+                        committed_seq = self._commit_bb_incremental_state(
+                            send_cmd,
+                            writer,
+                            now,
+                            committed_fields,
+                            pending_updates,
+                        )
                     else:
                         committed_seq = self._bb_aux_heating_pending.record(
                             writer,
@@ -2820,6 +2928,10 @@ class MideaACDevice(MideaDevice):
                             after = self._attributes[attr]
                             if after != before:
                                 reverted_updates[attr.value] = after
+                        if DeviceAttributes.mode.value in reverted_updates:
+                            reverted_updates.update(
+                                self._refresh_temperature_limits(),
+                            )
                         self._rollback_bb_single_control_tracker(
                             send_cmd,
                             committed_seq,
@@ -2847,12 +2959,7 @@ class MideaACDevice(MideaDevice):
                         )
                     sent = True
 
-                if (
-                    (writer is not None or self._allows_cloud_pending)
-                    and isinstance(send_cmd, SubProtocolFreshAirSet)
-                    and send_cmd.inherit_speed
-                ):
-                    self._resolve_bb_fresh_air_inherited_speed(send_cmd, writer)
+                self._resolve_bb_single_control_fields(send_cmd, writer)
 
                 offline_cb = (
                     confirm_follow_me_offline
@@ -4164,6 +4271,81 @@ class MideaACDevice(MideaDevice):
         self.build_send(message)
         return False, False
 
+    def _make_bb_incremental_set(
+        self,
+        attr: str,
+        value: bool | float | str,
+    ) -> SubProtocolIncrementalSet | None:
+        """Build a sparse BB C0/02 command for supported attributes."""
+        pv = self._message_protocol_version
+        cmd: SubProtocolIncrementalSet | None = None
+        if attr == DeviceAttributes.power:
+            cmd = SubProtocolIncrementalSet(pv, power=bool(value))
+        elif attr == DeviceAttributes.mode:
+            target_mode = int(value)
+            cmd = (
+                SubProtocolIncrementalSet(pv, power=False)
+                if target_mode == 0
+                else SubProtocolIncrementalSet(
+                    pv,
+                    power=True,
+                    mode=target_mode,
+                    dry=False,
+                    auto_fan_if_leaving_dry=(target_mode != DRY_MODE),
+                )
+            )
+        elif attr == DeviceAttributes.target_temperature:
+            cmd = SubProtocolIncrementalSet(pv, target_temperature=float(value))
+        elif attr == DeviceAttributes.fan_speed:
+            cmd = SubProtocolIncrementalSet(pv, fan_speed=int(value))
+        elif attr == DeviceAttributes.aux_heat_mode:
+            mode_str = str(value)
+            if mode_str in (AUX_HEAT_MODE_AUX_HEAT, AUX_HEAT_MODE_AUX_ONLY):
+                cmd = SubProtocolIncrementalSet(
+                    pv,
+                    power=True,
+                    mode=HEAT_MODE,
+                    dry=False,
+                    aux_heating=True,
+                    auto_fan_if_leaving_dry=True,
+                )
+            elif mode_str == AUX_HEAT_MODE_OFF:
+                cmd = SubProtocolIncrementalSet(pv, aux_heating=False)
+        elif attr in (DeviceAttributes.boost_mode, DeviceAttributes.eco_mode):
+            enabled = bool(value)
+            is_boost = attr == DeviceAttributes.boost_mode
+            cmd = SubProtocolIncrementalSet(
+                pv,
+                boost_mode=enabled if is_boost else (False if enabled else None),
+                eco_mode=(False if enabled else None) if is_boost else enabled,
+            )
+        elif attr in (
+            DeviceAttributes.swing_vertical,
+            DeviceAttributes.swing_horizontal,
+        ):
+            enabled = bool(value)
+            if attr == DeviceAttributes.swing_vertical:
+                cmd = SubProtocolIncrementalSet(pv, swing_vertical=enabled)
+            else:
+                cmd = SubProtocolIncrementalSet(pv, swing_horizontal=enabled)
+        elif attr in (DeviceAttributes.wind_ud_angle, DeviceAttributes.wind_lr_angle):
+            angle = self.get_dict_key_by_value(f"_{attr}s", str(value))
+            if angle is not None:
+                code = BB_AIRFLOW_DIRECTION_CODES[angle]
+                if attr == DeviceAttributes.wind_ud_angle:
+                    cmd = SubProtocolIncrementalSet(
+                        pv,
+                        swing_vertical=False,
+                        wind_ud_angle=code,
+                    )
+                else:
+                    cmd = SubProtocolIncrementalSet(
+                        pv,
+                        swing_horizontal=False,
+                        wind_lr_angle=code,
+                    )
+        return cmd
+
     def set_attribute(self, attr: str, value: bool | float | str) -> None:  # noqa: C901
         """Midea AC device set attribute."""
         self.reject_toshiba_write()
@@ -4186,6 +4368,12 @@ class MideaACDevice(MideaDevice):
                 SubProtocolAuxHeatingSet(self._message_protocol_version, bool(value)),
             )
             return
+        if self._model_capabilities.has_bb_c002_incremental:
+            if (inc_cmd := self._make_bb_incremental_set(attr, value)) is not None:
+                self.build_send(inc_cmd)
+                return
+            if attr in (DeviceAttributes.wind_ud_angle, DeviceAttributes.wind_lr_angle):
+                return
         # if nat a sensor
         message: (
             ToggleDisplay
@@ -4446,6 +4634,17 @@ class MideaACDevice(MideaDevice):
     ) -> None:
         """Midea AC device set target temperature."""
         self.reject_toshiba_write()
+        if self._model_capabilities.has_bb_c002_incremental:
+            inc_cmd = SubProtocolIncrementalSet(
+                self._message_protocol_version,
+                power=(True if mode is not None else None),
+                mode=mode,
+                dry=(False if mode is not None else None),
+                target_temperature=target_temperature,
+                auto_fan_if_leaving_dry=(mode is not None and mode != DRY_MODE),
+            )
+            self.build_send(inc_cmd)
+            return
         if mode is not None and not self._bb_fresh_air_ready():
             _LOGGER.debug(
                 "[%s] BB fresh-air state incomplete; skipping target temperature "
@@ -4485,6 +4684,15 @@ class MideaACDevice(MideaDevice):
     def set_swing(self, swing_vertical: bool, swing_horizontal: bool) -> None:
         """Midea AC device set swing."""
         self.reject_toshiba_write()
+        if self._model_capabilities.has_bb_c002_incremental:
+            self.build_send(
+                SubProtocolIncrementalSet(
+                    self._message_protocol_version,
+                    swing_vertical=swing_vertical,
+                    swing_horizontal=swing_horizontal,
+                ),
+            )
+            return
         message: MessageSubProtocolSet | StateSet = self.make_message_uniq_set()
         if isinstance(message, StateSet) or self._model_capabilities.has_bb_airflow:
             message.swing_vertical = swing_vertical
