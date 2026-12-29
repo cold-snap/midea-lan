@@ -274,6 +274,8 @@ BB_SWING_UD_CONTROL_OFFSET = 0
 BB_SWING_UD_CONTROL_MASK = 0x40
 BB_SWING_LR_CONTROL_OFFSET = 0
 BB_SWING_LR_CONTROL_MASK = 0x80
+BB_ENERGY_SAVE_CONTROL_OFFSET = 2
+BB_ENERGY_SAVE_CONTROL_MASK = 0x40
 BB_ECO_CONTROL_OFFSET = 6
 BB_ECO_CONTROL_MASK = 0x01
 BB_BUZZER_CONTROL_OFFSET = 13
@@ -1603,6 +1605,7 @@ class SubProtocolIncrementalSet(_SubProtocolSingleControlSet):
         aux_heating: bool | None = None,
         boost_mode: bool | None = None,
         eco_mode: bool | None = None,
+        sleep_mode: bool | None = None,
         swing_vertical: bool | None = None,
         swing_horizontal: bool | None = None,
         wind_ud_angle: int | None = None,
@@ -1626,6 +1629,7 @@ class SubProtocolIncrementalSet(_SubProtocolSingleControlSet):
         self.aux_heating = aux_heating
         self.boost_mode = boost_mode
         self.eco_mode = eco_mode
+        self.sleep_mode = sleep_mode
         self.swing_vertical = swing_vertical
         self.swing_horizontal = swing_horizontal
         self.wind_ud_angle = wind_ud_angle
@@ -1648,6 +1652,11 @@ class SubProtocolIncrementalSet(_SubProtocolSingleControlSet):
                 self.swing_horizontal,
             ),
             (BB_PTC_CONTROL_OFFSET, BB_PTC_CONTROL_MASK, self.aux_heating),
+            (
+                BB_ENERGY_SAVE_CONTROL_OFFSET,
+                BB_ENERGY_SAVE_CONTROL_MASK,
+                self.sleep_mode,
+            ),
             (BB_ECO_CONTROL_OFFSET, BB_ECO_CONTROL_MASK, self.eco_mode),
             (BB_BUZZER_CONTROL_OFFSET, BB_BUZZER_CONTROL_MASK, self.prompt_tone),
         ):

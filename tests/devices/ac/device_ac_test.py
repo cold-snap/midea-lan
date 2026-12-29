@@ -6497,15 +6497,21 @@ class TestMideaACDevice:
         assert cmds[7].aux_heating is True
         assert cmds[8].power is None
         assert cmds[8].aux_heating is False
-        # boost_mode / eco_mode mutual exclusion
+        # boost_mode / eco_mode mutual exclusion (also clears sleep_mode)
         assert cmds[9].boost_mode is True
         assert cmds[9].eco_mode is False
+        assert cmds[9].sleep_mode is False
+        assert cmds[9]._subprotocol_body[17:19] == b"\x40\x00"
         assert cmds[10].boost_mode is False
         assert cmds[10].eco_mode is None
+        assert cmds[10].sleep_mode is None
         assert cmds[11].eco_mode is True
         assert cmds[11].boost_mode is False
+        assert cmds[11].sleep_mode is False
+        assert cmds[11]._subprotocol_body[17:19] == b"\x40\x00"
         assert cmds[12].eco_mode is False
         assert cmds[12].boost_mode is None
+        assert cmds[12].sleep_mode is None
         # swing and fixed direction
         assert cmds[13].swing_vertical is True
         assert cmds[14].swing_horizontal is True
@@ -6666,6 +6672,116 @@ class TestMideaACDevice:
             assert dev.attributes[DeviceAttributes.mode] == 4
 
         asyncio.run(run_cloud_cases())
+
+    def test_bb_c002_review_regressions(self) -> None:
+        """Cover mode=0 temp, airflow pending/confirm, prompt_tone, PTC cap."""
+        # 1. set_target_temperature(21.5, mode=0) powers off before X11 arrives.
+        dev = self._make_device("23096633", 1)
+        dev._writer = Mock()
+        assert dev._model_capabilities.has_bb_airflow is True
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            dev.set_attribute(DeviceAttributes.prompt_tone, True)
+            dev.set_target_temperature(21.5, mode=0)
+            dev.set_attribute(DeviceAttributes.prompt_tone, False)
+            dev.set_target_temperature(22.0, mode=None)
+            dev.set_swing(True, False)
+            dev.set_attribute(DeviceAttributes.fan_speed, 60)
+
+        off_temp, on_temp, swing_cmd, fan_cmd = (
+            call.args[0] for call in send.call_args_list
+        )
+        assert off_temp.power is False
+        assert off_temp.mode is None
+        assert off_temp.dry is None
+        assert off_temp._subprotocol_body[15:17] == b"\x01\x00"
+        assert off_temp._subprotocol_body[23] == 0x00
+        assert off_temp._subprotocol_body[24] == 0xC9
+        assert off_temp._subprotocol_body[28:30] == b"\x20\x20"
+        assert on_temp._subprotocol_body[28:30] == b"\x20\x00"
+        assert swing_cmd._subprotocol_body[28:30] == b"\x20\x00"
+        assert fan_cmd._subprotocol_body[28:30] == b"\x20\x00"
+
+        # 2. Airflow intent is preserved into 0x20 fallback and confirmed by X11.
+        dev._bb_fresh_air_pending.mark_known(dev._writer)
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as fallback_send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            dev.set_attribute(DeviceAttributes.sleep_mode, True)
+        fallback_cmd = fallback_send.call_args.args[0]
+        assert isinstance(fallback_cmd, MessageSubProtocolSet)
+        assert fallback_cmd.swing_vertical is True
+        assert fallback_cmd.swing_horizontal is False
+
+        x11 = bytearray(75)
+        x11[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        x11[7] = 0x83
+        x11[35] = 0x50
+        x11[51] = 0x41
+        x11[52] = 60
+        dev.process_message(self._response(x11))
+        assert dev.attributes[DeviceAttributes.swing_vertical] is True
+        assert dev._bb_airflow_raw_angles[DeviceAttributes.wind_lr_angle] == 5
+
+        # 3. Cloud failure on set_swing rolls back _bb_airflow_pending.
+        cdev = self._make_device("23096633", 1)
+        cdev.set_cloud_only(True)
+        cdev._is_run = True
+
+        async def run_airflow_rollback() -> None:
+            async def fail_cloud(_data: bytes) -> bytes | None:
+                raise SocketException("swing boom")
+
+            cdev.set_cloud_send_factory(fail_cloud)
+            with patch("midealan.devices.ac.time.monotonic", return_value=100.0):
+                cdev.set_swing(True, True)
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+            assert not cdev._bb_airflow_pending.entries
+
+        asyncio.run(run_airflow_rollback())
+
+        # 4. C0/02 without has_bb_ptc_single_control still routes & confirms PTC.
+        ptc_dev = self._make_device("23096633", 1)
+        ptc_dev._writer = Mock()
+        ptc_dev._model_capabilities = replace(
+            ptc_dev._model_capabilities,
+            has_bb_ptc_single_control=False,
+        )
+        assert ptc_dev.make_subprotocol_message_set().bb_ptc_single_control is True
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as ptc_send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            ptc_dev.set_attribute(DeviceAttributes.aux_heat_mode, "aux_heat")
+            ptc_dev.set_attribute(DeviceAttributes.aux_heating, False)
+        assert all(
+            isinstance(call.args[0], SubProtocolIncrementalSet)
+            for call in ptc_send.call_args_list
+        )
+        ptc_off = bytearray(75)
+        ptc_off[:6] = bytearray([0xBB, 0, 0, 0, 0, 0x11])
+        ptc_off[7] = 0x80
+        ptc_off[51] = 0x41
+        ptc_off[52] = 60
+        ptc_dev.process_message(self._response(ptc_off))
+        assert not ptc_dev._bb_aux_heating_pending.entries
+        assert ptc_dev.attributes[DeviceAttributes.aux_heating] is False
 
     def test_bb_model_layout_registry_invariants(self) -> None:
         """Every BB fresh-air model must declare the matching control layout."""

@@ -4604,6 +4604,7 @@ class TestMessageACResponseA5:
             power=True,
             boost_mode=True,
             eco_mode=False,
+            sleep_mode=False,
             dry=True,
             swing_vertical=True,
             swing_horizontal=False,
@@ -4618,7 +4619,7 @@ class TestMessageACResponseA5:
         assert len(body) == 96
         assert body[15] == 0xCB
         assert body[16] == 0x4B
-        assert body[17] == 0x01
+        assert body[17] == 0x41
         assert body[18] == 0x01
         assert body[21] == 0x01
         assert body[22] == 0x00

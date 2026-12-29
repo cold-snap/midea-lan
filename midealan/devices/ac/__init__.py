@@ -509,6 +509,7 @@ AC_MODEL_CAPABILITIES = {
         ),
         uses_bb_protocol=True,
         bb_control_layout=BBControlLayout.AC_23096633_V1,
+        has_bb_airflow=True,
         has_bb_fresh_air=True,
         has_bb_wired_follow_me=True,
         has_bb_ptc_single_control=True,
@@ -1737,7 +1738,10 @@ class MideaACDevice(MideaDevice):
             self._update_bb_airflow(message, writer)
         if self._model_capabilities.has_bb_fresh_air:
             self._confirm_bb_fresh_air(message, writer)
-        if self._model_capabilities.has_bb_ptc_single_control:
+        if (
+            self._model_capabilities.has_bb_ptc_single_control
+            or self._model_capabilities.has_bb_c002_incremental
+        ):
             self._confirm_bb_aux_heating(message, writer)
         if has_fresh_air:
             if self._attributes[DeviceAttributes.fresh_air_power]:
@@ -2370,6 +2374,7 @@ class MideaACDevice(MideaDevice):
         message.control_layout = self._model_capabilities.bb_control_layout
         message.bb_ptc_single_control = (
             self._model_capabilities.has_bb_ptc_single_control
+            or self._model_capabilities.has_bb_c002_incremental
         )
         if self._uses_bb_state_preservation:
             with self._stream_state_lock:
@@ -2738,8 +2743,11 @@ class MideaACDevice(MideaDevice):
             | SubProtocolIncrementalSet
         ),
         committed_seq: int | None,
+        committed_airflow_seqs: dict[DeviceAttributes, int],
     ) -> None:
-        """Roll back the writer-scoped tracker entry for a single control."""
+        """Roll back the writer-scoped tracker entries for a single control."""
+        for axis, seq in committed_airflow_seqs.items():
+            self._bb_airflow_pending.rollback_seq(axis, seq)
         if isinstance(send_cmd, SubProtocolWiredFollowMeSet):
             self._bb_wired_follow_me.rollback_seq("follow_me", committed_seq)
         elif isinstance(send_cmd, SubProtocolFreshAirSet):
@@ -2753,10 +2761,39 @@ class MideaACDevice(MideaDevice):
         writer: "StreamWriter | None",
         now: float,
         committed_fields: list[tuple[DeviceAttributes, int]],
+        committed_airflow_seqs: dict[DeviceAttributes, int],
         pending_updates: list[tuple[dict[str, Any], str]],
     ) -> int | None:
         """Commit explicit BB C0/02 incremental fields into pending history."""
         committed_aux_seq: int | None = None
+        if self._model_capabilities.has_bb_airflow:
+            airflow_active = self._bb_airflow_pending.active_entries(
+                writer,
+                allow_offline=self._allows_cloud_pending,
+            )
+            for swing_attr, angle_attr in BB_AIRFLOW_AXES:
+                requested_swing = getattr(send_cmd, swing_attr)
+                requested_angle = getattr(send_cmd, angle_attr)
+                if requested_swing is None and requested_angle is None:
+                    continue
+                swing, angle = self._bb_airflow_for_write(
+                    swing_attr,
+                    angle_attr,
+                    airflow_active.get(swing_attr),
+                    now,
+                )
+                if requested_swing is not None:
+                    swing = bool(requested_swing)
+                if requested_angle is not None:
+                    angle = requested_angle
+                angle = 0 if swing else angle
+                committed_airflow_seqs[swing_attr] = self._bb_airflow_pending.record(
+                    writer,
+                    swing_attr,
+                    (swing, angle),
+                    BB_AIRFLOW_WRITE_GRACE_PERIOD,
+                    now,
+                )
         for attr in (
             DeviceAttributes.power,
             DeviceAttributes.mode,
@@ -2865,6 +2902,7 @@ class MideaACDevice(MideaDevice):
                     raise SocketException("Connection changed during BB send")
                 committed_seq: int | None = None
                 committed_fields: list[tuple[DeviceAttributes, int]] = []
+                committed_airflow_seqs: dict[DeviceAttributes, int] = {}
                 superseded_updates: dict[str, Any] = {}
 
                 def confirm_write() -> None:
@@ -2891,6 +2929,7 @@ class MideaACDevice(MideaDevice):
                             writer,
                             now,
                             committed_fields,
+                            committed_airflow_seqs,
                             pending_updates,
                         )
                     else:
@@ -2935,6 +2974,7 @@ class MideaACDevice(MideaDevice):
                         self._rollback_bb_single_control_tracker(
                             send_cmd,
                             committed_seq,
+                            committed_airflow_seqs,
                         )
                     self._publish_or_defer_bb_update(
                         reverted_updates,
@@ -4298,6 +4338,8 @@ class MideaACDevice(MideaDevice):
             cmd = SubProtocolIncrementalSet(pv, target_temperature=float(value))
         elif attr == DeviceAttributes.fan_speed:
             cmd = SubProtocolIncrementalSet(pv, fan_speed=int(value))
+        elif attr == DeviceAttributes.aux_heating:
+            cmd = SubProtocolIncrementalSet(pv, aux_heating=bool(value))
         elif attr == DeviceAttributes.aux_heat_mode:
             mode_str = str(value)
             if mode_str in (AUX_HEAT_MODE_AUX_HEAT, AUX_HEAT_MODE_AUX_ONLY):
@@ -4318,6 +4360,7 @@ class MideaACDevice(MideaDevice):
                 pv,
                 boost_mode=enabled if is_boost else (False if enabled else None),
                 eco_mode=(False if enabled else None) if is_boost else enabled,
+                sleep_mode=False if enabled else None,
             )
         elif attr in (
             DeviceAttributes.swing_vertical,
@@ -4344,6 +4387,8 @@ class MideaACDevice(MideaDevice):
                         swing_horizontal=False,
                         wind_lr_angle=code,
                     )
+        if cmd is not None:
+            cmd.prompt_tone = bool(self._attributes[DeviceAttributes.prompt_tone])
         return cmd
 
     def set_attribute(self, attr: str, value: bool | float | str) -> None:  # noqa: C901
@@ -4635,13 +4680,24 @@ class MideaACDevice(MideaDevice):
         """Midea AC device set target temperature."""
         self.reject_toshiba_write()
         if self._model_capabilities.has_bb_c002_incremental:
-            inc_cmd = SubProtocolIncrementalSet(
-                self._message_protocol_version,
-                power=(True if mode is not None else None),
-                mode=mode,
-                dry=(False if mode is not None else None),
-                target_temperature=target_temperature,
-                auto_fan_if_leaving_dry=(mode is not None and mode != DRY_MODE),
+            prompt_tone = bool(self._attributes[DeviceAttributes.prompt_tone])
+            inc_cmd = (
+                SubProtocolIncrementalSet(
+                    self._message_protocol_version,
+                    power=False,
+                    target_temperature=target_temperature,
+                    prompt_tone=prompt_tone,
+                )
+                if mode == 0
+                else SubProtocolIncrementalSet(
+                    self._message_protocol_version,
+                    power=(True if mode is not None else None),
+                    mode=mode,
+                    dry=(False if mode is not None else None),
+                    target_temperature=target_temperature,
+                    auto_fan_if_leaving_dry=(mode is not None and mode != DRY_MODE),
+                    prompt_tone=prompt_tone,
+                )
             )
             self.build_send(inc_cmd)
             return
@@ -4690,6 +4746,7 @@ class MideaACDevice(MideaDevice):
                     self._message_protocol_version,
                     swing_vertical=swing_vertical,
                     swing_horizontal=swing_horizontal,
+                    prompt_tone=bool(self._attributes[DeviceAttributes.prompt_tone]),
                 ),
             )
             return
