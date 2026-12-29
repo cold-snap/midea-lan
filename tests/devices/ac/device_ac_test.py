@@ -6730,9 +6730,42 @@ class TestMideaACDevice:
         x11[35] = 0x50
         x11[51] = 0x41
         x11[52] = 60
-        dev.process_message(self._response(x11))
-        assert dev.attributes[DeviceAttributes.swing_vertical] is True
-        assert dev._bb_airflow_raw_angles[DeviceAttributes.wind_lr_angle] == 5
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as after_x11_send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            dev.process_message(self._response(x11))
+            assert dev.attributes[DeviceAttributes.swing_vertical] is True
+            assert dev._bb_airflow_raw_angles[DeviceAttributes.wind_lr_angle] == 5
+            assert not dev._bb_airflow_pending.entries
+            dev.set_attribute(DeviceAttributes.sleep_mode, True)
+        after_x11_cmd = after_x11_send.call_args.args[0]
+        assert isinstance(after_x11_cmd, MessageSubProtocolSet)
+        assert after_x11_cmd.body[35] == 0x50
+
+        # Explicit fixed-angle write remains protected against a stale angle.
+        lr_angle = next(iter(dev._wind_lr_angles.values()))
+        with (
+            patch.object(
+                MideaDevice,
+                "_build_send",
+                side_effect=self._confirm_central_airflow_send,
+            ) as explicit_send,
+            patch("midealan.devices.ac.time.monotonic", return_value=100.0),
+        ):
+            dev.set_attribute(DeviceAttributes.wind_lr_angle, lr_angle)
+            dev.process_message(self._response(x11))
+            assert DeviceAttributes.swing_horizontal in dev._bb_airflow_pending.entries
+            dev.set_attribute(DeviceAttributes.sleep_mode, True)
+        explicit_fallback = explicit_send.call_args_list[-1].args[0]
+        assert isinstance(explicit_fallback, MessageSubProtocolSet)
+        assert explicit_fallback.wind_lr_angle == (
+            explicit_send.call_args_list[0].args[0].wind_lr_angle
+        )
 
         # 3. Cloud failure on set_swing rolls back _bb_airflow_pending.
         cdev = self._make_device("23096633", 1)

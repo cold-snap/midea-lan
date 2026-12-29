@@ -896,7 +896,7 @@ class MideaACDevice(MideaDevice):
         )
         self._bb_airflow_pending: _BBPendingTracker[
             DeviceAttributes,
-            tuple[bool, int],
+            tuple[bool, int | None],
         ] = _BBPendingTracker()
         self._bb_standard_fresh_air: _BBPendingTracker[str, tuple[bool, int]] = (
             _BBPendingTracker(allow_offline=True)
@@ -2776,17 +2776,22 @@ class MideaACDevice(MideaDevice):
                 requested_angle = getattr(send_cmd, angle_attr)
                 if requested_swing is None and requested_angle is None:
                     continue
-                swing, angle = self._bb_airflow_for_write(
-                    swing_attr,
-                    angle_attr,
-                    airflow_active.get(swing_attr),
-                    now,
+                active = airflow_active.get(swing_attr)
+                if active is not None and now < active[1]:
+                    prev_swing, prev_angle = active[0]
+                else:
+                    prev_swing = bool(self._attributes[swing_attr])
+                    prev_angle = None
+                swing = (
+                    bool(requested_swing) if requested_swing is not None else prev_swing
                 )
-                if requested_swing is not None:
-                    swing = bool(requested_swing)
-                if requested_angle is not None:
+                angle: int | None
+                if swing:
+                    angle = 0
+                elif requested_angle is not None:
                     angle = requested_angle
-                angle = 0 if swing else angle
+                else:
+                    angle = prev_angle
                 committed_airflow_seqs[swing_attr] = self._bb_airflow_pending.record(
                     writer,
                     swing_attr,
@@ -3717,16 +3722,15 @@ class MideaACDevice(MideaDevice):
         self,
         swing_attr: DeviceAttributes,
         angle_attr: DeviceAttributes,
-        pending: tuple[tuple[bool, int], float, int] | None,
+        pending: tuple[tuple[bool, int | None], float, int] | None,
         now: float,
     ) -> tuple[bool, int]:
         """Return the current intent for an axis, or its last reported state."""
+        last_angle = self._bb_airflow_raw_angles.get(angle_attr, 0)
         if pending is not None and now < pending[1]:
-            return pending[0]
-        return (
-            bool(self._attributes[swing_attr]),
-            self._bb_airflow_raw_angles.get(angle_attr, 0),
-        )
+            swing, angle = pending[0]
+            return swing, last_angle if angle is None else angle
+        return bool(self._attributes[swing_attr]), last_angle
 
     def _update_bb_airflow(
         self,
@@ -3750,7 +3754,8 @@ class MideaACDevice(MideaDevice):
                 continue
             (swing, angle), deadline, _ = pending
             if now >= deadline or (
-                getattr(message, swing_attr, None) == swing and reported_angle == angle
+                getattr(message, swing_attr, None) == swing
+                and (angle is None or reported_angle == angle)
             ):
                 self._bb_airflow_pending.pop(swing_attr)
 
